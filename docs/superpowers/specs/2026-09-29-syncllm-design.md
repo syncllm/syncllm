@@ -116,7 +116,7 @@ Proposed onboarding target: a new user completes a two-client handoff within fiv
 
 ## Delivery order and commercial hypothesis
 
-First deliver the vertical configuration path: project identity, revisions, resolution, MCP definitions, pinned skills, and two adapters. Then deliver the memory/handoff path and chat connection. Each milestone must be usable end to end; avoid building a general plugin marketplace or sync engine first.
+First deliver memory recall: project scope, remember/recall/forget, lexical and optional semantic retrieval, and a recall evaluation corpus with measured results. Then deliver the vertical configuration path: project identity, revisions, resolution, MCP definitions, pinned skills, and two adapters. Then deliver handoffs and the chat connection. Each milestone must be usable end to end; avoid building a general plugin marketplace or sync engine first.
 
 Keep the self-hosted core open source. Managed hosting, reliable backups, and shared access across machines are possible paid conveniences, not validated willingness to pay. The license selection is a separate release decision; this document does not add a license or claim one is already chosen.
 
