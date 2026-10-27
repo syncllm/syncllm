@@ -1,10 +1,11 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, str::FromStr, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use sqlx::PgPool;
+use sqlx::{PgPool, postgres::PgConnectOptions};
 use syncllm::{
     embed::{Embedder, LocalE5},
+    eval,
     memory::{self, Kind, Mode, NewMemory, RecallQuery, Scope},
 };
 use uuid::Uuid;
@@ -55,6 +56,13 @@ enum Command {
     },
     /// Embed records that have no vector for the current model.
     Index,
+    /// Measure recall quality in a temporary database and print a Markdown report.
+    Eval {
+        #[arg(long, default_value = "eval/corpus.json")]
+        corpus: PathBuf,
+        #[arg(long, default_value = "eval/cases.json")]
+        cases: PathBuf,
+    },
     /// Delete a memory record's content.
     Forget {
         #[command(flatten)]
@@ -169,6 +177,31 @@ async fn main() -> Result<()> {
                 total += stored;
             }
             println!("indexed {total} records with {}", embedder.model());
+        }
+        Command::Eval { corpus, cases } => {
+            let corpus: eval::Corpus = serde_json::from_slice(&std::fs::read(&corpus)?)
+                .with_context(|| format!("parse {}", corpus.display()))?;
+            let cases: Vec<eval::Case> = serde_json::from_slice(&std::fs::read(&cases)?)
+                .with_context(|| format!("parse {}", cases.display()))?;
+            let embedder = load_embedder(cli.model_dir)?;
+
+            let name = format!("syncllm_eval_{}", Uuid::now_v7().simple());
+            sqlx::query(&format!("create database {name}"))
+                .execute(&pool)
+                .await?;
+            let options = PgConnectOptions::from_str(&cli.database_url)?.database(&name);
+            let result = async {
+                let scratch = PgPool::connect_with(options).await?;
+                syncllm::MIGRATOR.run(&scratch).await?;
+                let report = eval::run(&scratch, &embedder, &corpus, &cases).await;
+                scratch.close().await;
+                anyhow::Ok(report?)
+            }
+            .await;
+            sqlx::query(&format!("drop database {name}"))
+                .execute(&pool)
+                .await?;
+            print!("{}", result?);
         }
         Command::Forget { scope, id } => {
             if !memory::forget(&pool, scope.resolve(&pool).await?, id).await? {

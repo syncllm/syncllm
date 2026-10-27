@@ -1,0 +1,44 @@
+{
+  "records": [
+    { "key": "s1", "project": "shopfront", "kind": "decision", "content": "Deploy the storefront to Cloudflare Workers with the SvelteKit adapter; Pages is not used." },
+    { "key": "s2", "project": "shopfront", "kind": "convention", "content": "Prices are stored as integer yen in the database; never use floats for money." },
+    { "key": "s3", "project": "shopfront", "kind": "pitfall", "content": "Stripe webhooks arrive out of order. Check the event created timestamp before updating an order status." },
+    { "key": "s4", "project": "shopfront", "kind": "decision", "content": "Product images are resized by Cloudflare Images at request time; originals live in R2." },
+    { "key": "s5", "project": "shopfront", "kind": "convention", "content": "Use Tailwind with Phosphor icons; do not add a second icon set." },
+    { "key": "s6", "project": "shopfront", "kind": "pitfall", "content": "D1 limits a single query to 100 bound parameters, so batch inserts of cart lines in chunks of 50." },
+    { "key": "s7", "project": "shopfront", "kind": "handoff", "content": "Checkout redesign: payment step done, address autocomplete remains, see PR #142." },
+    { "key": "s8", "project": "shopfront", "kind": "decision", "content": "Send order confirmation emails through SendGrid." },
+    { "key": "s9", "project": "shopfront", "kind": "decision", "content": "Send order confirmation emails through Resend; SendGrid was removed in October.", "supersedes": "s8" },
+    { "key": "s10", "project": "shopfront", "kind": "convention", "content": "Feature flags live in a KV namespace named FLAGS and are read once per request." },
+    { "key": "s11", "project": "shopfront", "kind": "pitfall", "content": "Session cookies need SameSite=Lax or the Stripe redirect back to checkout loses the session." },
+    { "key": "s12", "project": "shopfront", "kind": "decision", "content": "Search uses D1 full-text search via FTS5; Algolia was rejected for cost." },
+
+    { "key": "l1", "project": "ledger", "kind": "decision", "content": "The ledger API is written in Rust with Axum and runs on Fly.io in the nrt region." },
+    { "key": "l2", "project": "ledger", "kind": "convention", "content": "Every journal entry must balance: the sum of debits equals the sum of credits, enforced by a database constraint trigger." },
+    { "key": "l3", "project": "ledger", "kind": "pitfall", "content": "sqlx offline mode needs cargo sqlx prepare before CI builds, or compile-time query checks fail." },
+    { "key": "l4", "project": "ledger", "kind": "decision", "content": "Monetary amounts use rust_decimal with four decimal places; rounding happens only at invoice output." },
+    { "key": "l5", "project": "ledger", "kind": "convention", "content": "Database migrations are forward-only; write a new migration to revert a change." },
+    { "key": "l6", "project": "ledger", "kind": "pitfall", "content": "Postgres advisory locks are held per session, so the connection pool can leak them; use transaction-level locks." },
+    { "key": "l7", "project": "ledger", "kind": "handoff", "content": "Consumption tax report: 10% and 8% reduced rates are done; the invoice registration number field remains." },
+    { "key": "l8", "project": "ledger", "kind": "decision", "content": "Run the nightly reconciliation job with a cron container on Fly." },
+    { "key": "l9", "project": "ledger", "kind": "decision", "content": "Run the nightly reconciliation job as a Fly scheduled machine; the cron container was retired.", "supersedes": "l8" },
+    { "key": "l10", "project": "ledger", "kind": "convention", "content": "Log with tracing in JSON format and include the request id in every span." },
+    { "key": "l11", "project": "ledger", "kind": "pitfall", "content": "Fly.io deploys fail when the release command runs migrations against a read replica; point DATABASE_URL at the primary." },
+    { "key": "l12", "project": "ledger", "kind": "decision", "content": "Authentication uses API keys hashed with Argon2; there is no user password login." },
+
+    { "key": "k1", "project": "kansai-clinic", "kind": "decision", "content": "問い合わせチャットボットは院内マニュアルのPDFを検索して回答する。回答には必ず出典ページを付ける。" },
+    { "key": "k2", "project": "kansai-clinic", "kind": "pitfall", "content": "診療時間の質問は祝日の扱いを間違えやすい。祝日カレンダーを毎年更新すること。" },
+    { "key": "k3", "project": "kansai-clinic", "kind": "convention", "content": "患者の氏名や電話番号はログに残さない。マスキングしてから保存する。" },
+    { "key": "k4", "project": "kansai-clinic", "kind": "decision", "content": "埋め込みモデルは多言語対応のものを使い、日本語の全文検索にはpg_bigmを使う。" },
+    { "key": "k5", "project": "kansai-clinic", "kind": "handoff", "content": "予約変更フローの評価セットは30問完成。残りはキャンセルポリシーの質問。" },
+    { "key": "k6", "project": "kansai-clinic", "kind": "pitfall", "content": "Scanned PDFs from the clinic have no text layer; run OCR before chunking." },
+    { "key": "k7", "project": "kansai-clinic", "kind": "convention", "content": "Answers that mention medication must end with a reminder to consult the doctor." },
+
+    { "key": "p1", "project": null, "kind": "convention", "content": "Prefer Bun over npm, pnpm, or yarn for JavaScript projects." },
+    { "key": "p2", "project": null, "kind": "convention", "content": "Write commit messages in conventional commit format and never add AI co-author lines." },
+    { "key": "p3", "project": null, "kind": "convention", "content": "Default web stack: SvelteKit, Tailwind, and Cloudflare Workers." },
+    { "key": "p4", "project": null, "kind": "pitfall", "content": "On macOS, Homebrew Postgres runs as the login user, so local connection URLs need no password." },
+    { "key": "p5", "project": null, "kind": "convention", "content": "Reply to Japanese clients in polite form (です・ます調) and use katakana for English technical terms only when the client does." },
+    { "key": "p6", "project": null, "kind": "decision", "content": "Use a Hetzner VPS for long-running services that need Postgres; use Workers for edge APIs." }
+  ]
+}

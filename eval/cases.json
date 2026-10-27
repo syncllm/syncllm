@@ -1,0 +1,43 @@
+[
+  { "id": "q01", "tag": "exact", "project": "shopfront", "include_personal": false, "query": "stripe webhook order status", "expected": ["s3"] },
+  { "id": "q02", "tag": "exact", "project": "shopfront", "include_personal": false, "query": "D1 bound parameters limit", "expected": ["s6"] },
+  { "id": "q03", "tag": "exact", "project": "ledger", "include_personal": false, "query": "sqlx prepare CI", "expected": ["l3"] },
+  { "id": "q04", "tag": "exact", "project": "ledger", "include_personal": false, "query": "advisory locks connection pool", "expected": ["l6"] },
+  { "id": "q05", "tag": "exact", "project": "ledger", "include_personal": false, "query": "nightly reconciliation job", "expected": ["l9"] },
+  { "id": "q06", "tag": "exact", "project": "shopfront", "include_personal": false, "query": "order confirmation emails", "expected": ["s9"] },
+  { "id": "q07", "tag": "exact", "project": null, "include_personal": true, "query": "Bun or npm", "expected": ["p1"] },
+  { "id": "q08", "tag": "exact", "project": "shopfront", "include_personal": false, "query": "feature flags KV", "expected": ["s10"] },
+  { "id": "q09", "tag": "exact", "project": "shopfront", "include_personal": false, "query": "icon library", "expected": ["s5"] },
+  { "id": "q10", "tag": "exact", "project": "shopfront", "include_personal": false, "query": "what is left on the checkout work?", "expected": ["s7"] },
+  { "id": "q11", "tag": "exact", "project": "ledger", "include_personal": false, "query": "what remains for the tax report?", "expected": ["l7"] },
+  { "id": "q12", "tag": "exact", "project": "kansai-clinic", "include_personal": false, "query": "OCR scanned PDF", "expected": ["k6"] },
+
+  { "id": "q13", "tag": "paraphrase", "project": "shopfront", "include_personal": false, "query": "Where does the web shop get hosted?", "expected": ["s1"] },
+  { "id": "q14", "tag": "paraphrase", "project": "shopfront", "include_personal": false, "query": "how should I represent currency amounts?", "expected": ["s2"] },
+  { "id": "q15", "tag": "paraphrase", "project": "shopfront", "include_personal": false, "query": "users get logged out after paying", "expected": ["s11"] },
+  { "id": "q16", "tag": "paraphrase", "project": "shopfront", "include_personal": false, "query": "which tool powers the catalog lookup?", "expected": ["s12"] },
+  { "id": "q17", "tag": "paraphrase", "project": "ledger", "include_personal": false, "query": "which programming language and hosting does the accounting backend use?", "expected": ["l1"] },
+  { "id": "q18", "tag": "paraphrase", "project": "ledger", "include_personal": false, "query": "how do we roll back a schema update?", "expected": ["l5"] },
+  { "id": "q19", "tag": "paraphrase", "project": "ledger", "include_personal": false, "query": "how do clients log in?", "expected": ["l12"] },
+  { "id": "q20", "tag": "paraphrase", "project": "ledger", "include_personal": false, "query": "how do we guarantee the books are consistent?", "expected": ["l2"] },
+  { "id": "q21", "tag": "paraphrase", "project": "shopfront", "include_personal": true, "query": "which package manager should I use?", "expected": ["p1"] },
+
+  { "id": "q22", "tag": "ja-to-en", "project": "shopfront", "include_personal": false, "query": "Stripeのwebhookの順番が前後する問題", "expected": ["s3"] },
+  { "id": "q23", "tag": "ja-to-en", "project": "ledger", "include_personal": false, "query": "消費税レポートの残作業は？", "expected": ["l7"] },
+  { "id": "q24", "tag": "ja-to-en", "project": "ledger", "include_personal": false, "query": "本番デプロイでマイグレーションが失敗する", "expected": ["l11"] },
+  { "id": "q25", "tag": "ja-to-en", "project": "shopfront", "include_personal": false, "query": "商品画像の保存場所", "expected": ["s4"] },
+  { "id": "q26", "tag": "ja-to-en", "project": null, "include_personal": true, "query": "コミットメッセージのルール", "expected": ["p2"] },
+  { "id": "q27", "tag": "ja-to-en", "project": "ledger", "include_personal": false, "query": "金額の小数点の扱い", "expected": ["l4"] },
+  { "id": "q28", "tag": "ja-to-en", "project": "kansai-clinic", "include_personal": false, "query": "薬について回答するときの注意", "expected": ["k7"] },
+
+  { "id": "q29", "tag": "en-to-ja", "project": "kansai-clinic", "include_personal": false, "query": "do we log patient phone numbers?", "expected": ["k3"] },
+  { "id": "q30", "tag": "en-to-ja", "project": "kansai-clinic", "include_personal": false, "query": "holiday opening hours mistakes", "expected": ["k2"] },
+  { "id": "q31", "tag": "en-to-ja", "project": "kansai-clinic", "include_personal": false, "query": "which full-text search extension for Japanese?", "expected": ["k4"] },
+
+  { "id": "q32", "tag": "ja-to-ja", "project": "kansai-clinic", "include_personal": false, "query": "チャットボットの回答に出典を付けるか", "expected": ["k1"] },
+  { "id": "q33", "tag": "ja-to-ja", "project": "kansai-clinic", "include_personal": false, "query": "予約変更の評価セットの進捗", "expected": ["k5"] },
+
+  { "id": "q34", "tag": "scope", "project": "shopfront", "include_personal": false, "query": "Fly.io deploy region", "expected": ["s1"] },
+  { "id": "q35", "tag": "scope", "project": "ledger", "include_personal": false, "query": "where do we store money values and with what precision", "expected": ["l4"] },
+  { "id": "q36", "tag": "scope", "project": null, "include_personal": true, "query": "where should I host a Postgres-backed service?", "expected": ["p6"] }
+]
