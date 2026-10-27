@@ -1,7 +1,12 @@
+use std::{path::PathBuf, sync::Arc};
+
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use sqlx::PgPool;
-use syncllm::memory::{self, Kind, NewMemory, RecallQuery, Scope};
+use syncllm::{
+    embed::{Embedder, LocalE5},
+    memory::{self, Kind, Mode, NewMemory, RecallQuery, Scope},
+};
 use uuid::Uuid;
 
 /// Development CLI. It talks to PostgreSQL directly until the service exists.
@@ -10,6 +15,9 @@ use uuid::Uuid;
 struct Cli {
     #[arg(long, env = "DATABASE_URL")]
     database_url: String,
+    /// Embedding model cache. Defaults to ~/.cache/syncllm/models.
+    #[arg(long, env = "SYNCLLM_MODEL_DIR")]
+    model_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -36,12 +44,17 @@ enum Command {
     Recall {
         #[command(flatten)]
         scope: ScopeArgs,
+        /// lexical, semantic, or hybrid.
+        #[arg(long, default_value = "hybrid")]
+        mode: String,
         #[arg(long, default_value_t = 10)]
         limit: i64,
         #[arg(long, default_value_t = 4000)]
         budget_chars: usize,
         query: String,
     },
+    /// Embed records that have no vector for the current model.
+    Index,
     /// Delete a memory record's content.
     Forget {
         #[command(flatten)]
@@ -116,21 +129,46 @@ async fn main() -> Result<()> {
         }
         Command::Recall {
             scope,
+            mode,
             limit,
             budget_chars,
             query,
         } => {
-            let hits = memory::recall(
+            let mode = match mode.as_str() {
+                "lexical" => Mode::Lexical,
+                "semantic" => Mode::Semantic,
+                "hybrid" => Mode::Hybrid,
+                other => bail!("unknown mode {other:?}"),
+            };
+            let embedder = match mode {
+                Mode::Lexical => None,
+                _ => Some(load_embedder(cli.model_dir)?),
+            };
+            let recall = memory::recall(
                 &pool,
+                embedder.as_ref(),
                 &RecallQuery {
                     text: query,
                     scope: scope.resolve(&pool).await?,
+                    mode,
                     limit,
                     budget_chars,
                 },
             )
             .await?;
-            println!("{}", serde_json::to_string_pretty(&hits)?);
+            println!("{}", serde_json::to_string_pretty(&recall)?);
+        }
+        Command::Index => {
+            let embedder = load_embedder(cli.model_dir)?;
+            let mut total = 0;
+            loop {
+                let stored = memory::index_pending(&pool, &embedder, 64).await?;
+                if stored == 0 {
+                    break;
+                }
+                total += stored;
+            }
+            println!("indexed {total} records with {}", embedder.model());
         }
         Command::Forget { scope, id } => {
             if !memory::forget(&pool, scope.resolve(&pool).await?, id).await? {
@@ -139,4 +177,14 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn load_embedder(model_dir: Option<PathBuf>) -> Result<Arc<dyn Embedder>> {
+    let dir = match model_dir {
+        Some(dir) => dir,
+        None => PathBuf::from(std::env::var("HOME").context("HOME is not set")?)
+            .join(".cache/syncllm/models"),
+    };
+    let model = LocalE5::load(dir).map_err(anyhow::Error::msg)?;
+    Ok(Arc::new(model))
 }

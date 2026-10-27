@@ -1,9 +1,11 @@
-use std::{fmt, str::FromStr};
+use std::{collections::HashMap, fmt, str::FromStr, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row, postgres::PgRow};
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+use crate::embed::{DIMENSION, Embedder, to_pgvector};
 
 pub const MAX_CONTENT_CHARS: usize = 16_000;
 
@@ -13,6 +15,8 @@ pub enum Error {
     Invalid(String),
     #[error("memory {0} is missing, already superseded, or outside the scope")]
     SupersedeTarget(Uuid),
+    #[error("embedding failed: {0}")]
+    Embedding(String),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -104,18 +108,43 @@ pub struct NewMemory {
     pub idempotency_key: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Lexical,
+    Semantic,
+    Hybrid,
+}
+
 #[derive(Debug, Clone)]
 pub struct RecallQuery {
     pub text: String,
     pub scope: Scope,
+    pub mode: Mode,
     pub limit: i64,
     pub budget_chars: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct Recall {
+    /// The mode that ran. It is lexical when no embedder is available or the
+    /// query embedding fails.
+    pub mode: Mode,
+    /// In-scope records without a vector for the current model. Semantic
+    /// results cannot include them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unindexed: Option<i64>,
+    pub hits: Vec<Hit>,
+}
+
+/// `score` is ts_rank_cd for lexical, cosine similarity for semantic, and the
+/// fused RRF score for hybrid. Ranks are 1-based positions in each retriever.
+#[derive(Debug, Clone, Serialize)]
 pub struct Hit {
     pub memory: Memory,
     pub score: f64,
+    pub lexical_rank: Option<usize>,
+    pub semantic_rank: Option<usize>,
 }
 
 const COLUMNS: &str = "id, project_id, kind, content, source, agent_generated, created_at";
@@ -204,8 +233,10 @@ pub async fn remember(pool: &PgPool, new: NewMemory) -> Result<Memory> {
     Memory::from_row(&row)
 }
 
-/// Removes the content and keeps a content-free marker for stale clients.
+/// Removes the content and its vector, and keeps a content-free marker for
+/// stale clients.
 pub async fn forget(pool: &PgPool, scope: Scope, id: Uuid) -> Result<bool> {
+    let mut tx = pool.begin().await?;
     let result = sqlx::query(&format!(
         "update memories
          set content = '', source = '', deleted_at = now(), updated_at = now()
@@ -214,18 +245,121 @@ pub async fn forget(pool: &PgPool, scope: Scope, id: Uuid) -> Result<bool> {
     .bind(id)
     .bind(scope.project)
     .bind(scope.include_personal)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(result.rows_affected() == 1)
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query("delete from memory_embeddings where memory_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
-/// Lexical recall. Query terms are OR-ed so that a natural-language question
-/// matches records that share only some of its words; ts_rank_cd puts records
-/// with more and closer matches first.
-pub async fn recall(pool: &PgPool, query: &RecallQuery) -> Result<Vec<Hit>> {
+/// Embeds up to `batch` live records that have no vector for the current
+/// model. Returns how many it stored; zero means the index is current.
+pub async fn index_pending(
+    pool: &PgPool,
+    embedder: &Arc<dyn Embedder>,
+    batch: i64,
+) -> Result<usize> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(&format!(
+        "select id, content from memories m
+         where {LIVE} and not exists (
+             select 1 from memory_embeddings e where e.memory_id = m.id and e.model = $1
+         )
+         order by created_at
+         limit $2"
+    ))
+    .bind(embedder.model())
+    .bind(batch)
+    .fetch_all(pool)
+    .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let texts: Vec<String> = rows.iter().map(|(_, content)| content.clone()).collect();
+    let e = embedder.clone();
+    let vectors = blocking(move || e.embed_passages(&texts)).await?;
+
+    let mut stored = 0;
+    for ((id, _), vector) in rows.iter().zip(vectors) {
+        check_dimension(&vector)?;
+        // The row lock stops a concurrent forget from leaving a vector behind.
+        let result = sqlx::query(
+            "insert into memory_embeddings (memory_id, model, embedding)
+             select id, $2, $3::vector from memories
+             where id = $1 and deleted_at is null
+             for share
+             on conflict (memory_id) do update
+             set model = excluded.model, embedding = excluded.embedding",
+        )
+        .bind(id)
+        .bind(embedder.model())
+        .bind(to_pgvector(&vector))
+        .execute(pool)
+        .await?;
+        stored += result.rows_affected() as usize;
+    }
+    Ok(stored)
+}
+
+/// Candidates taken from each retriever before hybrid fusion.
+const CANDIDATES: i64 = 50;
+
+/// Reciprocal rank fusion constant (Cormack, Clarke and Buettcher, 2009).
+const RRF_K: f64 = 60.0;
+
+pub async fn recall(
+    pool: &PgPool,
+    embedder: Option<&Arc<dyn Embedder>>,
+    query: &RecallQuery,
+) -> Result<Recall> {
     if query.limit < 1 {
         return Err(Error::Invalid("limit must be at least 1".into()));
     }
+
+    let query_vector = match embedder {
+        Some(e) if query.mode != Mode::Lexical => {
+            let (e2, text) = (e.clone(), query.text.clone());
+            blocking(move || e2.embed_query(&text))
+                .await
+                .ok()
+                .map(|v| (v, e.model()))
+        }
+        _ => None,
+    };
+    let Some((vector, model)) = query_vector else {
+        let hits = lexical(pool, query, query.limit).await?;
+        return Ok(Recall {
+            mode: Mode::Lexical,
+            unindexed: None,
+            hits: fit_budget(hits, query.budget_chars),
+        });
+    };
+    check_dimension(&vector)?;
+
+    let hits = if query.mode == Mode::Semantic {
+        semantic(pool, query, &vector, model, query.limit).await?
+    } else {
+        let lexical = lexical(pool, query, CANDIDATES).await?;
+        let semantic = semantic(pool, query, &vector, model, CANDIDATES).await?;
+        fuse(lexical, semantic, query.limit)
+    };
+    Ok(Recall {
+        mode: query.mode,
+        unindexed: Some(count_unindexed(pool, query.scope, model).await?),
+        hits: fit_budget(hits, query.budget_chars),
+    })
+}
+
+/// Query terms are OR-ed so that a natural-language question matches records
+/// that share only some of its words; ts_rank_cd puts records with more and
+/// closer matches first.
+async fn lexical(pool: &PgPool, query: &RecallQuery, limit: i64) -> Result<Vec<Hit>> {
     let rows = sqlx::query(&format!(
         "select {COLUMNS}, ts_rank_cd(search, q)::float8 as score
          from memories,
@@ -237,18 +371,99 @@ pub async fn recall(pool: &PgPool, query: &RecallQuery) -> Result<Vec<Hit>> {
     .bind(&query.text)
     .bind(query.scope.project)
     .bind(query.scope.include_personal)
-    .bind(query.limit)
+    .bind(limit)
     .fetch_all(pool)
     .await?;
+    ranked(&rows, |hit, rank| hit.lexical_rank = Some(rank))
+}
 
+async fn semantic(
+    pool: &PgPool,
+    query: &RecallQuery,
+    vector: &[f32],
+    model: &str,
+    limit: i64,
+) -> Result<Vec<Hit>> {
+    let mut tx = pool.begin().await?;
+    // Without iterative scans, the scope filter runs after the HNSW scan and
+    // can drop in-scope neighbours.
+    sqlx::query("set local hnsw.iterative_scan = strict_order")
+        .execute(&mut *tx)
+        .await?;
+    let rows = sqlx::query(&format!(
+        "select {COLUMNS}, (1 - (e.embedding <=> $1::vector))::float8 as score
+         from memories m
+         join memory_embeddings e on e.memory_id = m.id and e.model = $4
+         where {LIVE} and {IN_SCOPE}
+         order by e.embedding <=> $1::vector
+         limit $5"
+    ))
+    .bind(to_pgvector(vector))
+    .bind(query.scope.project)
+    .bind(query.scope.include_personal)
+    .bind(model)
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    ranked(&rows, |hit, rank| hit.semantic_rank = Some(rank))
+}
+
+async fn count_unindexed(pool: &PgPool, scope: Scope, model: &str) -> Result<i64> {
+    let count = sqlx::query_scalar(&format!(
+        "select count(*) from memories m
+         where {LIVE} and {IN_SCOPE} and not exists (
+             select 1 from memory_embeddings e where e.memory_id = m.id and e.model = $1
+         )"
+    ))
+    .bind(model)
+    .bind(scope.project)
+    .bind(scope.include_personal)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
+fn ranked(rows: &[PgRow], set_rank: impl Fn(&mut Hit, usize)) -> Result<Vec<Hit>> {
     let mut hits = Vec::with_capacity(rows.len());
-    for row in &rows {
-        hits.push(Hit {
+    for (i, row) in rows.iter().enumerate() {
+        let mut hit = Hit {
             memory: Memory::from_row(row)?,
             score: row.try_get("score")?,
-        });
+            lexical_rank: None,
+            semantic_rank: None,
+        };
+        set_rank(&mut hit, i + 1);
+        hits.push(hit);
     }
-    Ok(fit_budget(hits, query.budget_chars))
+    Ok(hits)
+}
+
+/// Reciprocal rank fusion: each retriever adds 1 / (RRF_K + rank). It uses
+/// ranks only, so ts_rank_cd and cosine scores need no normalisation.
+fn fuse(lexical: Vec<Hit>, semantic: Vec<Hit>, limit: i64) -> Vec<Hit> {
+    let rrf = |rank: Option<usize>| rank.map_or(0.0, |r| 1.0 / (RRF_K + r as f64));
+    let mut by_id: HashMap<Uuid, Hit> = HashMap::new();
+    for hit in lexical.into_iter().chain(semantic) {
+        by_id
+            .entry(hit.memory.id)
+            .and_modify(|seen| seen.semantic_rank = hit.semantic_rank)
+            .or_insert(hit);
+    }
+    let mut fused: Vec<Hit> = by_id
+        .into_values()
+        .map(|mut hit| {
+            hit.score = rrf(hit.lexical_rank) + rrf(hit.semantic_rank);
+            hit
+        })
+        .collect();
+    fused.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then(b.memory.created_at.cmp(&a.memory.created_at))
+    });
+    fused.truncate(limit as usize);
+    fused
 }
 
 /// Keeps hits in rank order and skips any hit that no longer fits.
@@ -264,4 +479,23 @@ fn fit_budget(hits: Vec<Hit>, budget_chars: usize) -> Vec<Hit> {
             true
         })
         .collect()
+}
+
+fn check_dimension(vector: &[f32]) -> Result<()> {
+    if vector.len() != DIMENSION {
+        return Err(Error::Embedding(format!(
+            "expected {DIMENSION} dimensions, got {}",
+            vector.len()
+        )));
+    }
+    Ok(())
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::result::Result<T, String> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Embedding(e.to_string()))?
+        .map_err(Error::Embedding)
 }

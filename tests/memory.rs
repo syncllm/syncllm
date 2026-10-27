@@ -1,5 +1,5 @@
 use sqlx::PgPool;
-use syncllm::memory::{self, Error, Kind, NewMemory, RecallQuery, Scope};
+use syncllm::memory::{self, Error, Kind, Mode, NewMemory, RecallQuery, Scope};
 use uuid::Uuid;
 
 fn new(project: Option<Uuid>, content: &str) -> NewMemory {
@@ -21,15 +21,17 @@ fn query(text: &str, project: Option<Uuid>, include_personal: bool) -> RecallQue
             project,
             include_personal,
         },
+        mode: Mode::Lexical,
         limit: 10,
         budget_chars: 4000,
     }
 }
 
 async fn recall_ids(pool: &PgPool, q: RecallQuery) -> Vec<Uuid> {
-    memory::recall(pool, &q)
+    memory::recall(pool, None, &q)
         .await
         .unwrap()
+        .hits
         .into_iter()
         .map(|hit| hit.memory.id)
         .collect()
