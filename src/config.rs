@@ -322,7 +322,18 @@ fn assigned_credential(text: &str) -> bool {
         let after = &text[at + 1..];
         // "auth:app", "token:read" and "mcp-token:1.2" are ordinary.
         let spaced = after.starts_with([' ', '"', '\'', '\\']) || text[..at].ends_with(quote);
-        if sign == ":" && !spaced && ordinary_suffix(after) {
+        let lower = name.to_ascii_lowercase().replace(['-', '_'], "");
+        let certain = [
+            "password",
+            "passwd",
+            "authorization",
+            "cookie",
+            "apikey",
+            "clientsecret",
+        ]
+        .iter()
+        .any(|word| lower.contains(word));
+        if sign == ":" && !spaced && !certain && ordinary_suffix(after) {
             return false;
         }
         // "--filter key=env" is ordinary; "?key=abc" is not.
@@ -386,7 +397,10 @@ fn login_credentials(words: &[&str]) -> Vec<usize> {
         let own = !name.contains("mcp") && !name.starts_with("mongodb");
         if let Some(known) = PROGRAMS.iter().find(|p| own && name.starts_with(**p)) {
             program = known;
-        } else if program == "sshpass" && !word.starts_with('-') && previous != "-p" {
+        } else if program == "sshpass"
+            && !word.starts_with('-')
+            && !["-p", "-P", "-f", "-d"].contains(&previous)
+        {
             // The program that sshpass starts; its -p is a port.
             program = "";
         }
@@ -511,7 +525,12 @@ impl McpServer {
                     let flag = i.checked_sub(1).map_or("", |i| self.args[i].as_str());
                     let named = flag.starts_with('-') && !value.starts_with('-');
                     let name = if named { flag } else { "" };
-                    literal_credential(name, value) || logins.contains(&(first_arg + i))
+                    // After a header flag, a scope or a tag is not possible.
+                    let header = matches!(flag, "-H" | "--header")
+                        && masked(value)
+                            .split_once(':')
+                            .is_some_and(|(name, value)| named_credential(name.trim(), value));
+                    header || literal_credential(name, value) || logins.contains(&(first_arg + i))
                 }
                 Slot::Url => {
                     let after = value.split_once("://").map_or("", |(_, rest)| rest);
@@ -934,6 +953,13 @@ mod tests {
             "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={CFG='auth:dummy'}",
             "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={CFG='secrets:dummy'}",
             "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['Token:12345678']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['--header','Token:/dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['--header','X-Auth:latest']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['--header','Token:v12345']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={CFG='password:/dummy'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={CFG='client_secret:/dummy'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['api_key:12.34']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='sshpass'\nargs=['-P','assword','-p','dummy','ssh','h']",
             "[preferences]\ndb='postgres://admin:dummy@db/x'",
             "[instructions.a]\ntext='use ghp_aaaaaaaaaaaaaaaaaaaaaaaa'",
         ] {

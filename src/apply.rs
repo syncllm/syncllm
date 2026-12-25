@@ -242,10 +242,14 @@ fn set_mode(_: &File, _: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+const TEMP_PREFIX: &str = ".syncllm-tmp-";
+
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let dir = path.parent().context("path has no parent")?;
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .tempfile_in(dir)?;
     temp.write_all(bytes)?;
     set_mode(temp.as_file(), mode)?;
     temp.as_file().sync_all()?;
@@ -779,6 +783,24 @@ impl Root {
         Ok(())
     }
 
+    /// A killed apply can leave the temporary file of its last write.
+    fn remove_temporary(&self, files: &[Saved]) {
+        let dirs: BTreeSet<PathBuf> = files
+            .iter()
+            .filter(|f| !self.linked(&f.path))
+            .filter_map(|f| Some(self.dir.join(&f.path).parent()?.to_path_buf()))
+            .collect();
+        for entry in dirs
+            .iter()
+            .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
+        {
+            if entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
+                // What stays is harmless.
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
     fn save_state(&self) -> Result<()> {
         write_atomic(
             &self.state_dir.join("state.json"),
@@ -810,6 +832,7 @@ impl Root {
     /// file changed since, it stays, or with `strict` nothing is restored.
     fn undo(&mut self, from: &Path, strict: bool) -> Result<Undone> {
         let snapshot: Snapshot = serde_json::from_slice(&fs::read(from)?)?;
+        self.remove_temporary(&snapshot.files);
         let mut deletes = BTreeSet::new();
         let mut writes = Vec::new();
         let mut kept = Vec::new();
@@ -1165,9 +1188,12 @@ mod tests {
         fs::rename(root.previous(), root.journal()).unwrap();
         drop(root);
         fs::remove_file(f.dir.join("b.md")).unwrap();
+        let temporary = format!("{TEMP_PREFIX}x");
+        f.write(&temporary, "part");
 
         assert!(f.apply(vec![]).is_err());
         f.root().recover().unwrap();
+        assert!(!f.exists(&temporary));
         assert_eq!(f.text("a.md"), "one");
         assert!(!f.exists("b.md"));
         f.apply(vec![file("a.md", "one")]).unwrap();
