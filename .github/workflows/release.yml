@@ -8,7 +8,17 @@ permissions:
   contents: read
 
 jobs:
+  draft:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes -R "$GITHUB_REPOSITORY"
+
   binaries:
+    needs: draft
     strategy:
       matrix:
         include:
@@ -33,7 +43,6 @@ jobs:
           name=syncllm-${{ matrix.target }}
           tar -czf "$name.tar.gz" -C target/release syncllm
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes -R "$GITHUB_REPOSITORY" || true
           gh release upload "$GITHUB_REF_NAME" "$name.tar.gz" "$name.tar.gz.sha256" -R "$GITHUB_REPOSITORY"
 
   image:

@@ -27,10 +27,10 @@ docker compose -f deploy/compose.yaml exec app syncllm admin create-token laptop
 The last command prints a token once. The first start downloads the embedding model (490 MB).
 Until it is loaded, recall uses full-text search only and says so in `degraded`.
 
-On a server with less memory, set `SYNCLLM_LEXICAL_ONLY=true` for the app. Recall then finds only
+On a server with less memory, run `export SYNCLLM_LEXICAL_ONLY=true` first. Recall then finds only
 records that share words with the query, and it does not segment Japanese text.
 
-Without Docker: PostgreSQL 17 with pgvector 0.8, then `DATABASE_URL=... syncllm serve --migrate`
+Without Docker: Linux with glibc 2.38 or later, or macOS; PostgreSQL 17 with pgvector 0.8, then `DATABASE_URL=... syncllm serve --migrate`
 behind a proxy that terminates TLS.
 
 ## Connect a computer
@@ -47,7 +47,7 @@ syncllm doctor
 
 `apply` writes `.mcp.json`, `.claude/`, `opencode.json` and `.opencode/` in the checkout. It adds
 its own entries and keeps yours. It stops when you changed something that it wrote, or when a file
-exists that it did not write. `syncllm rollback` undoes the last apply.
+exists that it did not write. `--overwrite TARGET` accepts the replacement. `syncllm rollback` undoes the last apply.
 
 These files include your personal profile. Add them to `.gitignore` if you do not want to share
 them. Claude Code asks you to approve the servers in `.mcp.json` once.
@@ -92,7 +92,8 @@ args = ["${path:DOCS}"]
 digest = "sha256:..."                    # printed by `skill add`
 ```
 
-Profiles hold no credentials: `publish` refuses values that look like one. `${cred:NAME}` becomes a
+Do not put credentials in a profile. `publish` refuses common names and formats, but it cannot
+recognise every secret. `${cred:NAME}` becomes a
 reference to an environment variable in the client file. `${path:NAME}` needs a local value in
 `~/.config/syncllm/config.toml`:
 

@@ -2,6 +2,8 @@
 
 Status: implemented for v1. `apply` configures a checkout; it does not change client files in the home directory, except the Claude Desktop registration.
 
+Differences from this text: a memory record has no owner or revision field, because one installation has one owner and a correction creates a new record that supersedes the old one. A missing local binding and an unsupported capability are CLI reports, because the service does not know the machine. Onboarding time and Claude Desktop are not measured or tested yet.
+
 ## Purpose and agreed direction
 
 SyncLLM helps people switch between coding agents and AI chats while working on multiple projects. Personal preferences, project decisions, session handoffs, MCP server definitions, and skills should follow the user with clear project boundaries.
