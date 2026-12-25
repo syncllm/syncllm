@@ -294,7 +294,7 @@ fn strip_scheme(value: &str) -> &str {
         .trim_start()
 }
 
-/// A path, a scope or an image tag after a colon.
+/// A scope or an image tag after a colon.
 fn ordinary_suffix(text: &str) -> bool {
     let word = text
         .split(|c: char| c.is_whitespace() || ",;'\"".contains(c))
@@ -305,8 +305,7 @@ fn ordinary_suffix(text: &str) -> bool {
         && (version.contains('.') || version.len() < word.len())
         && version.len() <= 12
         && version.chars().all(|c| c.is_ascii_digit() || c == '.');
-    tag || word.starts_with('/')
-        || matches!(word, "read" | "write" | "admin" | "app" | "latest" | "*")
+    tag || matches!(word, "read" | "write" | "admin" | "app" | "latest" | "*")
 }
 
 /// Finds `name=value` and `name: value` anywhere in the text: in a query, a
@@ -333,7 +332,13 @@ fn assigned_credential(text: &str) -> bool {
         ]
         .iter()
         .any(|word| lower.contains(word));
-        if sign == ":" && !spaced && !certain && ordinary_suffix(after) {
+        // A header holds no scope, tag or volume.
+        let before = text[..at].trim_end_matches(|c| quote(c) || c == ' ');
+        let before = before.strip_suffix(name).unwrap_or(before);
+        let flag = before.trim_end_matches(|c| quote(c) || c == ' ' || c == '=');
+        let header = flag.ends_with("-H") || flag.ends_with("--header");
+        let volume = after.starts_with('/') && (before.ends_with('/') || lower.ends_with("auth"));
+        if sign == ":" && !spaced && !certain && !header && (volume || ordinary_suffix(after)) {
             return false;
         }
         // "--filter key=env" is ordinary; "?key=abc" is not.
@@ -524,13 +529,12 @@ impl McpServer {
                 Slot::Arg(i) => {
                     let flag = i.checked_sub(1).map_or("", |i| self.args[i].as_str());
                     let named = flag.starts_with('-') && !value.starts_with('-');
+                    if matches!(flag, "-H" | "--header") {
+                        let header = format!("{flag} {}", masked(value));
+                        return assigned_credential(&header) || literal_credential("", value);
+                    }
                     let name = if named { flag } else { "" };
-                    // After a header flag, a scope or a tag is not possible.
-                    let header = matches!(flag, "-H" | "--header")
-                        && masked(value)
-                            .split_once(':')
-                            .is_some_and(|(name, value)| named_credential(name.trim(), value));
-                    header || literal_credential(name, value) || logins.contains(&(first_arg + i))
+                    literal_credential(name, value) || logins.contains(&(first_arg + i))
                 }
                 Slot::Url => {
                     let after = value.split_once("://").map_or("", |(_, rest)| rest);
@@ -960,6 +964,25 @@ mod tests {
             "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={CFG='client_secret:/dummy'}",
             "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['api_key:12.34']",
             "[mcp_servers.a]\ntransport='stdio'\ncommand='sshpass'\nargs=['-P','assword','-p','dummy','ssh','h']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['--header=Token:/dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['-H','Token:/dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='curl -H Token:/dummy https://e.com'\n",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='sh'\nargs=['-c',\"curl -H 'Token:/dummy' https://e.com\"]",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['--header=X-Auth:latest']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['-H','X-Auth:latest']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='curl -H X-Auth:latest https://e.com'\n",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='sh'\nargs=['-c',\"curl -H 'X-Auth:latest' https://e.com\"]",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['--header=Private-Token:admin']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['-H','Private-Token:admin']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='curl -H Private-Token:admin https://e.com'\n",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='sh'\nargs=['-c',\"curl -H 'Private-Token:admin' https://e.com\"]",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['--header=Token:v12345']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['-H','Token:v12345']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='curl -H Token:v12345 https://e.com'\n",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='sh'\nargs=['-c',\"curl -H 'Token:v12345' https://e.com\"]",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['Token:/dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={CFG='access_token:/dummy'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['secret_key:/dummy']",
             "[preferences]\ndb='postgres://admin:dummy@db/x'",
             "[instructions.a]\ntext='use ghp_aaaaaaaaaaaaaaaaaaaaaaaa'",
         ] {
@@ -990,6 +1013,10 @@ mod tests {
             ("sshpass", "'-p','${cred:P}','ssh','-p','22','host'"),
             ("mysql", "'-uroot','-p${cred:P}','-P3306'"),
             ("x", "'--scope','token:read','--scopes','tokens:write'"),
+            (
+                "docker",
+                "'run','-v','auth:/auth','-v','/run/token:/token','img'",
+            ),
             ("mongodb-mcp-server", "'-p','8080'"),
             ("npx", "'-y','mongodb-mcp-server','-p','27017'"),
             ("docker", "'run','-u','www-data:root','org/mcp-token:1.2.3'"),
