@@ -433,7 +433,10 @@ impl Root {
 
     /// Two names of one file, on a disk that ignores case.
     fn same_file(&self, a: &str, b: &str) -> bool {
+        let lower = |s: &str| s.to_lowercase();
         a != b
+            && a.len() == b.len()
+            && lower(a) == lower(b)
             && fs::symlink_metadata(self.dir.join(a)).is_ok()
             && self.on_disk(a) == self.on_disk(b)
     }
@@ -733,11 +736,12 @@ impl Root {
             next: state.clone(),
             files: saved,
         };
+        // Shows which files an interrupted apply reached. It is empty before the
+        // journal exists, so an old list never describes a new journal.
+        let mut written = File::create(self.written())?;
         // Private, because a client configuration can hold secrets.
         write_atomic(&self.journal(), &serde_json::to_vec(&snapshot)?, 0o600)?;
 
-        // Shows which files an interrupted apply reached.
-        let mut written = File::create(self.written())?;
         // Deletes come first: a new path can need the place of an old one.
         let (deletes, writes): (Vec<_>, Vec<_>) = files.iter().partition(|(_, new)| new.is_none());
         let result = deletes
@@ -1260,6 +1264,22 @@ mod tests {
         f.apply(vec![entry("one", json!({}))]).unwrap();
         f.apply(vec![]).unwrap();
         assert!(f.text("c.json").contains("one"));
+    }
+
+    #[test]
+    fn a_large_replacement_stays_fast() {
+        let f = Fixture::new();
+        let items = |name: &str| -> Vec<Item> {
+            (0..300)
+                .map(|i| file(&format!("d/{name}{i}.md"), name))
+                .collect()
+        };
+        let start = std::time::Instant::now();
+        f.apply(items("a")).unwrap();
+        f.apply(items("b")).unwrap();
+        f.root().rollback().unwrap();
+        assert_eq!(f.text("d/a299.md"), "a");
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
     }
 
     #[test]
