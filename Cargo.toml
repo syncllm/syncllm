@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Keeps context and configuration in sync across coding agents"
 repository = "https://github.com/syncllm/syncllm"
+license = "MIT"
 publish = false
 
 [dependencies]

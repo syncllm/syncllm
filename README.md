@@ -9,6 +9,7 @@ MCP servers and skills in one place, and brings them to each coding agent or cha
 |---|---|---|---|---|---|
 | Claude Code | yes | yes | yes | yes | 2.1.358 |
 | OpenCode | yes | yes | yes | yes | 1.18.35 (connection and files) |
+| Pi | yes | no | no | no | 1.11.0 |
 | Claude Desktop | yes | no | no | no | not tested in the app |
 
 One installation serves one owner. There are no team roles.
@@ -52,6 +53,8 @@ After an interrupted apply, `syncllm recover` restores the old files and keeps t
 
 These files include your personal profile. Add them to `.gitignore` if you do not want to share
 them. Claude Code asks you to approve the servers in `.mcp.json` once.
+
+For Pi, run `pi mcp add syncllm -l -- syncllm mcp --project shop` in the checkout and trust the project.
 
 For Claude Desktop, run `syncllm connect claude-desktop --project shop` and restart the app.
 
@@ -146,3 +149,7 @@ cargo run --release --example load -- 100000
 ```
 
 The design is in `docs/superpowers/specs/2026-09-29-syncllm-design.md`.
+
+## License
+
+MIT, see `LICENSE`.
