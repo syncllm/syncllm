@@ -5,14 +5,19 @@ use sqlx::{PgPool, Row, postgres::PgRow};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::embed::{DIMENSION, Embedder, to_pgvector};
+use crate::embed::{DIMENSION, Embedder, chunk, to_pgvector};
 
 pub const MAX_CONTENT_CHARS: usize = 16_000;
+pub const MAX_SOURCE_CHARS: usize = 1_000;
+pub const MAX_QUERY_CHARS: usize = 2_000;
+pub const MAX_LIMIT: i64 = 100;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid input: {0}")]
     Invalid(String),
+    #[error("project {0:?} does not exist")]
+    UnknownProject(String),
     #[error("memory {0} is missing, already superseded, or outside the scope")]
     SupersedeTarget(Uuid),
     #[error("embedding failed: {0}")]
@@ -134,6 +139,9 @@ pub struct Recall {
     /// results cannot include them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unindexed: Option<i64>,
+    /// Why semantic retrieval did not run although the caller asked for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<String>,
     pub hits: Vec<Hit>,
 }
 
@@ -171,6 +179,15 @@ pub async fn ensure_project(pool: &PgPool, name: &str) -> Result<Uuid> {
     Ok(id)
 }
 
+/// Looks a project up without creating it, so a typo in a read is an error.
+pub async fn find_project(pool: &PgPool, name: &str) -> Result<Uuid> {
+    sqlx::query_scalar("select id from projects where name = $1")
+        .bind(name.trim())
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| Error::UnknownProject(name.trim().into()))
+}
+
 pub async fn remember(pool: &PgPool, new: NewMemory) -> Result<Memory> {
     if new.content.trim().is_empty() {
         return Err(Error::Invalid("content is empty".into()));
@@ -183,13 +200,18 @@ pub async fn remember(pool: &PgPool, new: NewMemory) -> Result<Memory> {
     if new.source.trim().is_empty() {
         return Err(Error::Invalid("source is empty".into()));
     }
+    if new.source.chars().count() > MAX_SOURCE_CHARS {
+        return Err(Error::Invalid(format!(
+            "source exceeds {MAX_SOURCE_CHARS} characters"
+        )));
+    }
 
     let mut tx = pool.begin().await?;
     let id = Uuid::now_v7();
     let inserted = sqlx::query(&format!(
         "insert into memories (id, project_id, kind, content, source, agent_generated, idempotency_key)
          values ($1, $2, $3, $4, $5, $6, $7)
-         on conflict (idempotency_key) do nothing
+         on conflict (project_id, idempotency_key) where idempotency_key is not null do nothing
          returning {COLUMNS}"
     ))
     .bind(id)
@@ -205,9 +227,11 @@ pub async fn remember(pool: &PgPool, new: NewMemory) -> Result<Memory> {
     let Some(row) = inserted else {
         // A retry with a known idempotency key returns the original record.
         let row = sqlx::query(&format!(
-            "select {COLUMNS} from memories where idempotency_key = $1"
+            "select {COLUMNS} from memories
+             where idempotency_key = $1 and project_id is not distinct from $2"
         ))
         .bind(&new.idempotency_key)
+        .bind(new.project)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -281,28 +305,47 @@ pub async fn index_pending(
         return Ok(0);
     }
 
-    let texts: Vec<String> = rows.iter().map(|(_, content)| content.clone()).collect();
+    let chunks: Vec<Vec<String>> = rows.iter().map(|(_, content)| chunk(content)).collect();
+    let texts: Vec<String> = chunks.iter().flatten().cloned().collect();
     let e = embedder.clone();
-    let vectors = blocking(move || e.embed_passages(&texts)).await?;
+    let mut vectors = blocking(move || e.embed_passages(&texts))
+        .await?
+        .into_iter();
 
     let mut stored = 0;
-    for ((id, _), vector) in rows.iter().zip(vectors) {
-        check_dimension(&vector)?;
-        // The row lock stops a concurrent forget from leaving a vector behind.
-        let result = sqlx::query(
-            "insert into memory_embeddings (memory_id, model, embedding)
-             select id, $2, $3::vector from memories
-             where id = $1 and deleted_at is null
-             for share
-             on conflict (memory_id) do update
-             set model = excluded.model, embedding = excluded.embedding",
-        )
-        .bind(id)
-        .bind(embedder.model())
-        .bind(to_pgvector(&vector))
-        .execute(pool)
-        .await?;
-        stored += result.rows_affected() as usize;
+    for ((id, _), chunks) in rows.iter().zip(&chunks) {
+        let mut tx = pool.begin().await?;
+        // The row lock stops a concurrent forget from leaving vectors behind.
+        let live =
+            sqlx::query("select 1 from memories where id = $1 and deleted_at is null for update")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_some();
+        sqlx::query("delete from memory_embeddings where memory_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        for n in 0..chunks.len() {
+            let vector = vectors
+                .next()
+                .ok_or_else(|| Error::Embedding("model returned too few vectors".into()))?;
+            check_dimension(&vector)?;
+            if live {
+                sqlx::query(
+                    "insert into memory_embeddings (memory_id, chunk, model, embedding)
+                     values ($1, $2, $3, $4::vector)",
+                )
+                .bind(id)
+                .bind(n as i32)
+                .bind(embedder.model())
+                .bind(to_pgvector(&vector))
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        stored += usize::from(live);
     }
     Ok(stored)
 }
@@ -318,29 +361,43 @@ pub async fn recall(
     embedder: Option<&Arc<dyn Embedder>>,
     query: &RecallQuery,
 ) -> Result<Recall> {
-    if query.limit < 1 {
-        return Err(Error::Invalid("limit must be at least 1".into()));
+    if !(1..=MAX_LIMIT).contains(&query.limit) {
+        return Err(Error::Invalid(format!(
+            "limit must be between 1 and {MAX_LIMIT}"
+        )));
+    }
+    if query.text.trim().is_empty() {
+        return Err(Error::Invalid("query is empty".into()));
+    }
+    if query.text.chars().count() > MAX_QUERY_CHARS {
+        return Err(Error::Invalid(format!(
+            "query exceeds {MAX_QUERY_CHARS} characters"
+        )));
     }
 
-    let query_vector = match embedder {
-        Some(e) if query.mode != Mode::Lexical => {
+    let embedded = match (query.mode, embedder) {
+        (Mode::Lexical, _) => Err(None),
+        (_, None) => Err(Some("no embedding model is loaded".to_string())),
+        (_, Some(e)) => {
             let (e2, text) = (e.clone(), query.text.clone());
             blocking(move || e2.embed_query(&text))
                 .await
-                .ok()
-                .map(|v| (v, e.model()))
+                .and_then(|v| check_dimension(&v).map(|()| (v, e.model())))
+                .map_err(|err| Some(err.to_string()))
         }
-        _ => None,
     };
-    let Some((vector, model)) = query_vector else {
-        let hits = lexical(pool, query, query.limit).await?;
-        return Ok(Recall {
-            mode: Mode::Lexical,
-            unindexed: None,
-            hits: fit_budget(hits, query.budget_chars),
-        });
+    let (vector, model) = match embedded {
+        Ok(v) => v,
+        Err(degraded) => {
+            let hits = lexical(pool, query, query.limit).await?;
+            return Ok(Recall {
+                mode: Mode::Lexical,
+                unindexed: None,
+                degraded,
+                hits: fit_budget(hits, query.budget_chars),
+            });
+        }
     };
-    check_dimension(&vector)?;
 
     let hits = if query.mode == Mode::Semantic {
         semantic(pool, query, &vector, model, query.limit).await?
@@ -352,6 +409,7 @@ pub async fn recall(
     Ok(Recall {
         mode: query.mode,
         unindexed: Some(count_unindexed(pool, query.scope, model).await?),
+        degraded: None,
         hits: fit_budget(hits, query.budget_chars),
     })
 }
@@ -390,21 +448,39 @@ async fn semantic(
     sqlx::query("set local hnsw.iterative_scan = strict_order")
         .execute(&mut *tx)
         .await?;
-    let rows = sqlx::query(&format!(
-        "select {COLUMNS}, (1 - (e.embedding <=> $1::vector))::float8 as score
-         from memories m
-         join memory_embeddings e on e.memory_id = m.id and e.model = $4
-         where {LIVE} and {IN_SCOPE}
-         order by e.embedding <=> $1::vector
-         limit $5"
-    ))
-    .bind(to_pgvector(vector))
-    .bind(query.scope.project)
-    .bind(query.scope.include_personal)
-    .bind(model)
-    .bind(limit)
-    .fetch_all(&mut *tx)
-    .await?;
+    // A long record has many chunks, so widen the window until it holds
+    // enough distinct records.
+    let mut window = limit * 4;
+    let rows = loop {
+        let rows = sqlx::query(&format!(
+            "with nearest as materialized (
+                 select {COLUMNS}, e.embedding <=> $1::vector as distance
+                 from memories m
+                 join memory_embeddings e on e.memory_id = m.id and e.model = $4
+                 where {LIVE} and {IN_SCOPE}
+                 order by e.embedding <=> $1::vector
+                 limit $5
+             ), best as (
+                 select distinct on (id) * from nearest order by id, distance
+             )
+             select {COLUMNS}, (1 - distance)::float8 as score,
+                    (select count(*) from nearest) as scanned
+             from best order by distance limit $6"
+        ))
+        .bind(to_pgvector(vector))
+        .bind(query.scope.project)
+        .bind(query.scope.include_personal)
+        .bind(model)
+        .bind(window)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        let scanned: i64 = rows.first().map_or(Ok(0), |row| row.try_get("scanned"))?;
+        if rows.len() as i64 == limit || scanned < window {
+            break rows;
+        }
+        window *= 4;
+    };
     tx.commit().await?;
     ranked(&rows, |hit, rank| hit.semantic_rank = Some(rank))
 }

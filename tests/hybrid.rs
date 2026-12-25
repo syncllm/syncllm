@@ -157,6 +157,7 @@ async fn missing_or_failing_embedder_falls_back_to_lexical(pool: PgPool) {
     for embedder in [None, Some(&broken)] {
         let result = recall(&pool, embedder, Mode::Hybrid, None, "deploy").await;
         assert_eq!(result.mode, Mode::Lexical);
+        assert!(result.degraded.is_some());
         assert_eq!(result.hits[0].memory.id, id);
     }
 }
@@ -210,4 +211,42 @@ async fn a_new_model_reindexes_every_record(pool: PgPool) {
 
     assert_eq!(memory::index_pending(&pool, &new, 10).await.unwrap(), 2);
     assert_eq!(memory::index_pending(&pool, &new, 10).await.unwrap(), 0);
+}
+
+#[sqlx::test(migrator = "syncllm::MIGRATOR")]
+async fn the_end_of_a_long_record_is_searchable_and_returned_once(pool: PgPool) {
+    let e = topics();
+    let filler = "filler ".repeat(1_000);
+    let long = save(&pool, None, &format!("{filler} deploy {filler}")).await;
+    let short = save(&pool, None, "Release on Fridays").await;
+    while memory::index_pending(&pool, &e, 10).await.unwrap() > 0 {}
+
+    let chunks: i64 =
+        sqlx::query_scalar("select count(*) from memory_embeddings where memory_id = $1")
+            .bind(long)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(chunks > 8);
+
+    let result = memory::recall(
+        &pool,
+        Some(&e),
+        &RecallQuery {
+            text: "ship".into(),
+            scope: Scope {
+                project: None,
+                include_personal: true,
+            },
+            mode: Mode::Semantic,
+            limit: 2,
+            budget_chars: usize::MAX,
+        },
+    )
+    .await
+    .unwrap();
+    let mut ids: Vec<Uuid> = result.hits.iter().map(|h| h.memory.id).collect();
+    ids.sort();
+    assert_eq!(ids, vec![long, short]);
+    assert!(result.hits.iter().all(|h| h.score > 0.9));
 }

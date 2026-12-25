@@ -82,12 +82,14 @@ struct ScopeArgs {
 }
 
 impl ScopeArgs {
-    async fn resolve(&self, pool: &PgPool) -> Result<Scope> {
+    /// Only a write may create the project.
+    async fn resolve(&self, pool: &PgPool, create: bool) -> Result<Scope> {
         if self.project.is_none() && !self.personal {
             bail!("pass --project, --personal, or both");
         }
         let project = match &self.project {
-            Some(name) => Some(memory::ensure_project(pool, name).await?),
+            Some(name) if create => Some(memory::ensure_project(pool, name).await?),
+            Some(name) => Some(memory::find_project(pool, name).await?),
             None => None,
         };
         Ok(Scope {
@@ -119,7 +121,7 @@ async fn main() -> Result<()> {
             if scope.project.is_some() && scope.personal {
                 bail!("a record belongs to one scope: pass --project or --personal");
             }
-            let scope = scope.resolve(&pool).await?;
+            let scope = scope.resolve(&pool, true).await?;
             let saved = memory::remember(
                 &pool,
                 NewMemory {
@@ -157,7 +159,7 @@ async fn main() -> Result<()> {
                 embedder.as_ref(),
                 &RecallQuery {
                     text: query,
-                    scope: scope.resolve(&pool).await?,
+                    scope: scope.resolve(&pool, false).await?,
                     mode,
                     limit,
                     budget_chars,
@@ -204,7 +206,7 @@ async fn main() -> Result<()> {
             print!("{}", result?);
         }
         Command::Forget { scope, id } => {
-            if !memory::forget(&pool, scope.resolve(&pool).await?, id).await? {
+            if !memory::forget(&pool, scope.resolve(&pool, false).await?, id).await? {
                 bail!("memory {id} is missing, already forgotten, or outside the scope");
             }
         }

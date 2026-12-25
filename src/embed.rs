@@ -53,8 +53,68 @@ impl Embedder for LocalE5 {
     }
 }
 
+/// The model reads at most 512 tokens. An ASCII character costs about a third
+/// of a token and a Japanese character about one, so weights of 1 and 3 keep a
+/// chunk below the limit for both.
+const CHUNK_WEIGHT: usize = 1_200;
+const OVERLAP_WEIGHT: usize = 150;
+
+/// Splits text into overlapping chunks, at whitespace where possible.
+pub fn chunk(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.trim().chars().collect();
+    let weight = |c: &char| if c.is_ascii() { 1 } else { 3 };
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    loop {
+        let (mut end, mut used) = (start, 0);
+        while end < chars.len() && used + weight(&chars[end]) <= CHUNK_WEIGHT {
+            used += weight(&chars[end]);
+            end += 1;
+        }
+        if end == chars.len() {
+            chunks.push(chars[start..].iter().collect());
+            return chunks;
+        }
+        // Break at whitespace only in the last quarter, so chunks stay large.
+        let floor = start + (end - start) * 3 / 4;
+        if let Some(i) = (floor..end).rev().find(|&i| chars[i].is_whitespace()) {
+            end = i + 1;
+        }
+        chunks.push(chars[start..end].iter().collect());
+        let (mut next, mut overlap) = (end, 0);
+        while overlap < OVERLAP_WEIGHT {
+            next -= 1;
+            overlap += weight(&chars[next]);
+        }
+        start = next;
+    }
+}
+
 /// pgvector text input format, bound as text and cast with `::vector`.
 pub fn to_pgvector(v: &[f32]) -> String {
     let parts: Vec<String> = v.iter().map(f32::to_string).collect();
     format!("[{}]", parts.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_text_is_one_chunk() {
+        assert_eq!(chunk(" Use bun. "), vec!["Use bun."]);
+    }
+
+    #[test]
+    fn long_text_is_covered_to_the_end_with_bounded_chunks() {
+        for text in ["word ".repeat(3_000), "日本語".repeat(3_000)] {
+            let chunks = chunk(&text);
+            assert!(chunks.len() > 1);
+            assert!(text.trim().ends_with(chunks.last().unwrap().as_str()));
+            for c in &chunks {
+                let weight: usize = c.chars().map(|c| if c.is_ascii() { 1 } else { 3 }).sum();
+                assert!(weight <= CHUNK_WEIGHT);
+            }
+        }
+    }
 }

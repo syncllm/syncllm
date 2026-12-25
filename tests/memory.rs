@@ -210,3 +210,53 @@ async fn rejects_empty_and_oversized_content(pool: PgPool) {
         Err(Error::Invalid(_))
     ));
 }
+
+#[sqlx::test(migrator = "syncllm::MIGRATOR")]
+async fn idempotency_keys_do_not_cross_projects(pool: PgPool) {
+    let a = memory::ensure_project(&pool, "a").await.unwrap();
+    let b = memory::ensure_project(&pool, "b").await.unwrap();
+    let keyed = |project, content: &str| NewMemory {
+        idempotency_key: Some("k1".into()),
+        ..new(project, content)
+    };
+    memory::remember(&pool, keyed(Some(a), "secret of a"))
+        .await
+        .unwrap();
+    let in_b = memory::remember(&pool, keyed(Some(b), "record of b"))
+        .await
+        .unwrap();
+
+    assert_eq!(in_b.content, "record of b");
+    assert_eq!(in_b.project_id, Some(b));
+}
+
+#[sqlx::test(migrator = "syncllm::MIGRATOR")]
+async fn find_project_does_not_create(pool: PgPool) {
+    assert!(matches!(
+        memory::find_project(&pool, "typo").await,
+        Err(Error::UnknownProject(_))
+    ));
+    let count: i64 = sqlx::query_scalar("select count(*) from projects")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[sqlx::test(migrator = "syncllm::MIGRATOR")]
+async fn recall_bounds_its_input(pool: PgPool) {
+    let long = "x".repeat(memory::MAX_QUERY_CHARS + 1);
+    for q in [
+        query(&long, None, true),
+        query(" ", None, true),
+        RecallQuery {
+            limit: memory::MAX_LIMIT + 1,
+            ..query("x", None, true)
+        },
+    ] {
+        assert!(matches!(
+            memory::recall(&pool, None, &q).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+}
