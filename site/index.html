@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SyncLLM: switch agents, keep your context</title>
-<meta name="description" content="A self-hosted service and CLI that keeps project decisions, handoffs, instructions, MCP servers and skills in sync across coding agents.">
+<title>SyncLLM: shared memory and config for coding agents</title>
+<meta name="description" content="A self-hosted server and CLI. Coding agents share project notes, instructions, MCP servers and skills.">
 <link rel="canonical" href="https://syncllm.dev/">
 <meta property="og:title" content="SyncLLM">
-<meta property="og:description" content="Switch agents. Keep your context.">
+<meta property="og:description" content="Shared memory and config for coding agents.">
 <meta property="og:url" content="https://syncllm.dev/">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23123c2f'/%3E%3Cpath d='M3 5h8M5 11h8' stroke='%23d7f25c' stroke-width='2.5'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/style.css">
@@ -19,45 +19,40 @@
 </header>
 <main>
   <section class="top">
-    <div>
-      <h1><span>Switch agents.</span> <span>Keep your context.</span></h1>
-      <p>One agent records a decision. The next agent, in another tool, finds it with its source. SyncLLM runs on your own server and carries memory, instructions, MCP servers and skills between them.</p>
-      <p><a class="button" href="#start">Get started</a></p>
-    </div>
-    <figure>
-      <ol class="handoff">
-        <li><b>Pi, 14:02</b><code>handoff</code><span>Objective: Ship refunds<br>Remaining: Build the approval screen</span></li>
-        <li><b>SyncLLM</b><code>project shop</code><span>Stored with its source. Recall in other projects does not return it.</span></li>
-        <li><b>Claude Code, 16:40</b><code>resume</code><span>Continues with the approval screen</span></li>
-      </ol>
-      <figcaption>A handoff between two agents in one project.</figcaption>
-    </figure>
+    <h1>Shared memory and config for coding agents</h1>
+    <p>SyncLLM is a server that you host, and a CLI. Agents connect to the server to save and read project notes. The CLI writes your instructions, MCP servers and skills into each project.</p>
+    <p>Open source. One user per server.</p>
   </section>
 
   <section>
-    <h2>What it keeps in sync</h2>
+    <h2>What it stores</h2>
     <dl>
-      <dt>Memory</dt>
-      <dd>Decisions, conventions, pitfalls and handoffs, each with a source. Agents use six MCP tools: <code>remember</code>, <code>recall</code>, <code>handoff</code>, <code>resume</code>, <code>forget</code> and <code>list_projects</code>.</dd>
-      <dt>Configuration</dt>
-      <dd>Instructions, preferences and MCP servers in versioned profiles. A project overrides your personal defaults, and <code>config explain</code> names the source of each value.</dd>
+      <dt>Notes</dt>
+      <dd>Decisions, conventions, pitfalls and handoffs, sorted by project. Each note has a source.</dd>
+      <dt>Config</dt>
+      <dd>Instructions, preferences and MCP servers. Project settings override your personal ones.</dd>
       <dt>Skills</dt>
-      <dd>Agent Skills from a folder or a Git commit, pinned by digest. A moving branch never changes what is installed.</dd>
+      <dd>Copies from a folder or a Git commit. They change only when you update them.</dd>
     </dl>
   </section>
 
-  <section>
-    <h2>It does not overwrite your edits</h2>
-    <p><code>syncllm diff</code> shows each change before <code>syncllm apply</code> writes it. When you changed a file, or a file exists that SyncLLM did not write, <code>apply</code> stops and names it. <code>syncllm rollback</code> undoes the last apply.</p>
-    <pre><code>$ syncllm apply
-conflict  .claude/skills/release/scripts/go.sh: it was changed after the last apply
-nothing was written; move your version away, or accept the replacement with --overwrite TARGET</code></pre>
+  <section id="start">
+    <h2>Get started</h2>
+    <p>Set up the server with the <a href="https://github.com/syncllm/syncllm#run-the-service">README</a>. Then, on your computer:</p>
+    <pre><code>syncllm login https://sync.example.com
+cd ~/dev/shop
+syncllm bind shop     # link this folder to a project
+syncllm diff          # show the changes
+syncllm apply         # write the files
+syncllm rollback      # undo the last apply</code></pre>
+    <p><code>apply</code> stops if it would replace a file that you wrote or changed.</p>
+    <p>Do not save passwords or keys in notes. The server does not check for them.</p>
   </section>
 
   <section>
     <h2>Clients</h2>
     <div class="scroll"><table>
-      <thead><tr><th>Client</th><th>Memory</th><th>Instructions</th><th>MCP servers</th><th>Skills</th></tr></thead>
+      <thead><tr><th>Client</th><th>Notes</th><th>Instructions</th><th>MCP servers</th><th>Skills</th></tr></thead>
       <tbody>
         <tr><th>Claude Code</th><td>yes</td><td>yes</td><td>yes</td><td>yes</td></tr>
         <tr><th>OpenCode</th><td>yes</td><td>yes</td><td>yes</td><td>yes</td></tr>
@@ -65,17 +60,6 @@ nothing was written; move your version away, or accept the replacement with --ov
         <tr><th>Claude Desktop</th><td>not tested</td><td>no</td><td>no</td><td>no</td></tr>
       </tbody>
     </table></div>
-  </section>
-
-  <section id="start">
-    <h2>Get started</h2>
-    <p>Run the service on a server with Docker. The <a href="https://github.com/syncllm/syncllm#run-the-service">README</a> has the full steps. Then connect a computer:</p>
-    <pre><code>syncllm login https://sync.example.com
-cd ~/dev/shop
-syncllm bind shop
-syncllm diff
-syncllm apply</code></pre>
-    <p>One installation serves one owner. Do not store passwords or keys in records: the service does not check them.</p>
   </section>
 </main>
 <footer>MIT license. <a href="https://github.com/syncllm/syncllm">Source on GitHub</a></footer>
