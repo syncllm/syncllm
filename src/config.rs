@@ -106,7 +106,7 @@ pub fn parts(s: &str) -> Result<Vec<Part<'_>>, String> {
             .ok_or_else(|| "a reference has no closing brace".to_string())?;
         let (kind, name) = body[..end].split_once(':').unwrap_or(("", &body[..end]));
         if !valid_id(name) {
-            return Err(format!("invalid reference name {name:?}"));
+            return Err("a reference has an invalid name".into());
         }
         out.push(match kind {
             "cred" => Part::Credential(name),
@@ -141,28 +141,47 @@ pub fn valid_skill_id(id: &str) -> bool {
 }
 
 fn secret_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase().replace(['-', '_'], "");
-    let setting = ["tokens", "tokenlimit", "tokenttl", "tokenfile"]
+    const PUBLIC_KEYS: [&str; 9] = [
+        "sortkey",
+        "publickey",
+        "primarykey",
+        "partitionkey",
+        "foreignkey",
+        "cachekey",
+        "hotkey",
+        "monkey",
+        "turkey",
+    ];
+    let name = name.trim_start_matches('-').to_ascii_lowercase();
+    if name.starts_with("no-") {
+        return false;
+    }
+    let last = name.rsplit(['-', '_']).next().unwrap_or("");
+    let joined = name.replace(['-', '_'], "").replace("tokenize", "");
+    if ["tokenttl", "tokenfile"]
         .iter()
-        .any(|word| name.ends_with(word));
-    !setting
-        && (name.ends_with("auth")
-            || name.ends_with("key")
-            || name.ends_with("pwd")
-            || [
-                "token",
-                "secret",
-                "password",
-                "passwd",
-                "passphrase",
-                "apikey",
-                "authorization",
-                "credential",
-                "cookie",
-                "signature",
-            ]
-            .iter()
-            .any(|word| name.contains(word)))
+        .any(|w| joined.ends_with(w))
+    {
+        return false;
+    }
+    matches!(last, "pass" | "pw" | "pat" | "sig")
+        || joined.ends_with("auth")
+        || joined.ends_with("pwd")
+        || (joined.ends_with("key") && !PUBLIC_KEYS.iter().any(|w| joined.ends_with(w)))
+        || [
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "passphrase",
+            "apikey",
+            "authorization",
+            "credential",
+            "cookie",
+            "signature",
+        ]
+        .iter()
+        .any(|word| joined.contains(word))
 }
 
 /// `scheme://user:password@host` with a literal password.
@@ -176,18 +195,24 @@ fn url_password(text: &str) -> bool {
     })
 }
 
-/// A long random word, such as a token in a URL path. Digests are public.
+/// A long random word, such as a token in a URL path. Digests are public, and
+/// so is a commit after `#` or `@`.
 fn opaque_word(text: &str) -> bool {
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == ':' || c == '_'))
-        .filter(|word| !word.starts_with("sha256:"))
-        .flat_map(|word| word.split(':'))
-        .any(|word| {
-            let has = |f: fn(&char) -> bool| word.chars().any(|c| f(&c));
-            let digits = has(char::is_ascii_digit);
-            let hex = word.len() >= 32 && word.chars().all(|c| c.is_ascii_hexdigit());
-            let mixed =
-                word.len() >= 24 && has(char::is_ascii_uppercase) && has(char::is_ascii_lowercase);
-            digits && (hex || mixed)
+    let mut before = ' ';
+    text.split_inclusive(|c: char| !(c.is_ascii_alphanumeric() || c == ':' || c == '_'))
+        .any(|chunk| {
+            let word = chunk.trim_end_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            let pinned = matches!(before, '#' | '@') && word.len() == 40;
+            before = chunk.chars().last().unwrap_or(' ');
+            !word.starts_with("sha256:")
+                && word.split(':').any(|word| {
+                    let has = |f: fn(&char) -> bool| word.chars().any(|c| f(&c));
+                    let hex = word.len() >= 32 && word.chars().all(|c| c.is_ascii_hexdigit());
+                    let mixed = word.len() >= 24
+                        && has(char::is_ascii_uppercase)
+                        && has(char::is_ascii_lowercase);
+                    has(char::is_ascii_digit) && ((hex && !pinned) || mixed)
+                })
         })
 }
 
@@ -219,74 +244,179 @@ pub fn looks_like_secret(text: &str) -> bool {
             })
 }
 
-/// The text of `value` without its references.
-fn literal_text(value: &str) -> String {
+/// Stands for a reference while a value is checked.
+const REFERENCE: char = '\0';
+
+/// The text of `value` with a mark in place of each reference.
+fn masked(value: &str) -> String {
     parts(value)
         .unwrap_or_else(|_| vec![Part::Text(value)])
         .into_iter()
-        .filter_map(|p| match p {
-            Part::Text(text) => Some(text),
-            _ => None,
+        .map(|p| match p {
+            Part::Text(text) => text.to_string(),
+            _ => REFERENCE.to_string(),
         })
         .collect()
 }
 
+/// `value` is masked text.
 fn named_credential(name: &str, value: &str) -> bool {
-    let literal = literal_text(value);
+    let literal = value.replace(REFERENCE, "");
     let literal = literal.trim();
-    let literal = ["Bearer", "Basic", "token"]
+    let number = !literal.is_empty() && literal.chars().all(|c| c.is_ascii_digit());
+    if matches!(name, "-u" | "--user" | "--userpwd" | "--proxy-user") {
+        // "name:password", but also the "uid:gid" of a container.
+        return literal.split_once(':').is_some_and(|(user, password)| {
+            !password.is_empty()
+                && !format!("{user}{password}")
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+        });
+    }
+    // MAX_TOKENS=4096 is a setting.
+    let lower = name.to_ascii_lowercase();
+    if number && (lower.ends_with("tokens") || lower.ends_with("limit")) {
+        return false;
+    }
+    let literal = strip_scheme(literal);
+    secret_name(name) && !matches!(literal, "" | "true" | "false" | "none" | "null")
+}
+
+fn strip_scheme(value: &str) -> &str {
+    ["Bearer", "Basic", "token"]
         .iter()
-        .find_map(|scheme| literal.strip_prefix(scheme))
-        .unwrap_or(literal)
-        .trim();
-    secret_name(name) && !literal.is_empty() && !matches!(literal, "true" | "false")
+        .find_map(|scheme| value.strip_prefix(scheme))
+        .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+        .unwrap_or(value)
+        .trim_start()
+}
+
+/// Finds `name=value` and `name: value` anywhere in the text: in a query, a
+/// header, JSON, a connection string or a shell command.
+fn assigned_credential(text: &str) -> bool {
+    let quote = |c: char| matches!(c, '"' | '\'' | '\\');
+    text.match_indices(['=', ':']).any(|(at, sign)| {
+        let name = text[..at].trim_end_matches(|c| quote(c) || c == ' ');
+        let name = name
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .next()
+            .unwrap_or("");
+        let value = text[at + 1..].trim_start_matches(|c| quote(c) || (c == ' ' && sign == ":"));
+        let value = strip_scheme(value)
+            .split(|c: char| quote(c) || c.is_whitespace() || "&;,}".contains(c))
+            .next()
+            .unwrap_or("");
+        named_credential(name, value)
+    })
 }
 
 /// True when `value`, stored under `name`, seems to hold a literal credential.
 /// It knows common names and formats; it cannot prove that a value is public.
 pub fn literal_credential(name: &str, value: &str) -> bool {
-    let literal = literal_text(value);
-    if looks_like_secret(&literal) || opaque_word(&literal) || named_credential(name, value) {
-        return true;
-    }
-    // "Authorization: Bearer x" as one argument.
-    if value
-        .split_once(':')
-        .is_some_and(|(name, value)| valid_id(name) && named_credential(name, value))
+    let text = masked(value);
+    let literal = text.replace(REFERENCE, "");
+    if looks_like_secret(&literal)
+        || opaque_word(&literal)
+        || named_credential(name, &text)
+        || assigned_credential(&text)
     {
         return true;
     }
-    // "?key=x&sig=y", "--token=x", and "--token x" inside a shell command.
-    let mut flag = "";
-    value.split([' ', '?', '&', '\n']).any(|word| {
-        let (name, value) = match word.split_once('=') {
-            Some(pair) => pair,
-            None if word.starts_with('-') => ("", ""),
-            None => (flag, word),
-        };
-        flag = if word.starts_with('-') { word } else { "" };
-        named_credential(name, value)
-    })
+    // "--token x" inside a shell command.
+    let words: Vec<&str> = text
+        .split_whitespace()
+        .map(|w| w.trim_matches(['"', '\'']))
+        .collect();
+    words
+        .windows(2)
+        .any(|w| w[0].starts_with('-') && !w[1].starts_with('-') && named_credential(w[0], w[1]))
+        || attached_password(&words)
+}
+
+/// `mysql -psecret`. Other programs use -p for a port or a package.
+fn attached_password(words: &[&str]) -> bool {
+    words
+        .iter()
+        .skip_while(|word| {
+            let program = word.rsplit('/').next().unwrap_or("");
+            !["mysql", "mariadb", "sshpass"]
+                .iter()
+                .any(|p| program.starts_with(p))
+        })
+        .skip(1)
+        .filter_map(|word| word.strip_prefix("-p"))
+        .any(|password| !password.replace(REFERENCE, "").is_empty())
+}
+
+/// One place in a server entry that holds text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Slot {
+    Command,
+    Arg(usize),
+    Env(String),
+    Url,
+    Header(String),
+}
+
+impl std::fmt::Display for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Slot::Command => f.write_str("command"),
+            Slot::Arg(i) => write!(f, "args[{i}]"),
+            Slot::Env(key) => write!(f, "env.{key}"),
+            Slot::Url => f.write_str("url"),
+            Slot::Header(key) => write!(f, "headers.{key}"),
+        }
+    }
 }
 
 impl McpServer {
-    /// Every string that may hold a reference: field label, key, value.
-    fn strings(&self) -> Vec<(String, &str, &str)> {
+    fn strings(&self) -> Vec<(Slot, &str)> {
         let mut out = Vec::new();
-        for (field, value) in [("command", &self.command), ("url", &self.url)] {
-            if let Some(value) = value {
-                out.push((field.to_string(), "", value.as_str()));
-            }
-        }
-        for (i, arg) in self.args.iter().enumerate() {
-            out.push((format!("args[{i}]"), "", arg));
-        }
-        for (field, map) in [("env", &self.env), ("headers", &self.headers)] {
-            for (key, value) in map {
-                out.push((format!("{field}.{key}"), key, value));
-            }
-        }
+        out.extend(self.command.iter().map(|v| (Slot::Command, v.as_str())));
+        out.extend(self.url.iter().map(|v| (Slot::Url, v.as_str())));
+        let args = self.args.iter().enumerate();
+        out.extend(args.map(|(i, v)| (Slot::Arg(i), v.as_str())));
+        let env = self.env.iter();
+        out.extend(env.map(|(k, v)| (Slot::Env(k.clone()), v.as_str())));
+        let headers = self.headers.iter();
+        out.extend(headers.map(|(k, v)| (Slot::Header(k.clone()), v.as_str())));
         out
+    }
+
+    pub fn get_mut(&mut self, slot: &Slot) -> Option<&mut String> {
+        match slot {
+            Slot::Command => self.command.as_mut(),
+            Slot::Arg(i) => self.args.get_mut(*i),
+            Slot::Env(key) => self.env.get_mut(key),
+            Slot::Url => self.url.as_mut(),
+            Slot::Header(key) => self.headers.get_mut(key),
+        }
+    }
+
+    /// The places that seem to hold a literal credential.
+    pub fn credentials(&self) -> Vec<Slot> {
+        let program = masked(self.command.as_deref().unwrap_or(""));
+        self.strings()
+            .into_iter()
+            .filter(|(slot, value)| match slot {
+                Slot::Env(key) | Slot::Header(key) => literal_credential(key, value),
+                Slot::Arg(i) => {
+                    let flag = i.checked_sub(1).map_or("", |i| self.args[i].as_str());
+                    let named = flag.starts_with('-') && !value.starts_with('-');
+                    let name = if named { flag } else { "" };
+                    let last = program.split_whitespace().last().unwrap_or("");
+                    literal_credential(name, value) || attached_password(&[last, &masked(value)])
+                }
+                Slot::Url => {
+                    let after = value.split_once("://").map_or("", |(_, rest)| rest);
+                    let host = after.split(['/', '?']).next().unwrap_or("");
+                    literal_credential("", value) || host.contains('@')
+                }
+                Slot::Command => literal_credential("", value),
+            })
+            .map(|(slot, _)| slot)
+            .collect()
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -307,41 +437,25 @@ impl McpServer {
                 }
             }
         }
-        let secret = |field: &str| {
-            Err(format!(
-                "{field} seems to hold a literal credential; use ${{cred:NAME}}"
-            ))
-        };
-        for (field, key, value) in self.strings() {
-            parts(value).map_err(|e| format!("{field}: {e}"))?;
+        for (slot, value) in self.strings() {
+            parts(value).map_err(|e| format!("{slot}: {e}"))?;
             // OpenCode expands these, so a profile could read local files.
             if value.contains("{env:") || value.contains("{file:") {
-                return Err(format!("{field}: use ${{cred:NAME}} or ${{path:NAME}}"));
-            }
-            if literal_credential(key, value) {
-                return secret(&field);
+                return Err(format!("{slot}: use ${{cred:NAME}} or ${{path:NAME}}"));
             }
         }
-        for (i, pair) in self.args.windows(2).enumerate() {
-            if pair[0].starts_with('-')
-                && !pair[1].starts_with('-')
-                && literal_credential(&pair[0], &pair[1])
-            {
-                return secret(&format!("args[{}]", i + 1));
-            }
+        if let Some(slot) = self.credentials().first() {
+            return Err(format!(
+                "{slot} seems to hold a literal credential; use ${{cred:NAME}}"
+            ));
         }
-        if let Some(url) = &self.url {
-            // A complete URL can be a credential.
-            if !["https://", "http://", "${cred:"]
+        // A complete URL can be a credential.
+        if self.url.as_ref().is_some_and(|url| {
+            !["https://", "http://", "${cred:"]
                 .iter()
                 .any(|start| url.starts_with(start))
-            {
-                return Err("url must start with https:// or http://".into());
-            }
-            let after = url.split_once("://").map_or("", |(_, rest)| rest);
-            if after.split(['/', '?']).next().unwrap_or("").contains('@') {
-                return secret("url");
-            }
+        }) {
+            return Err("url must start with https:// or http://".into());
         }
         Ok(())
     }
@@ -674,6 +788,18 @@ mod tests {
             "[mcp_servers.a]\ntransport='http'\nurl='https://e.com/Ab3dEf6hIj9kLm2nOp5qRs8t/mcp'",
             "[mcp_servers.a]\ntransport='http'\nurl='https://e.com'\nheaders={Cookie='a=dummy'}",
             "[mcp_servers.a]\ntransport='http'\nurl='https://e.com'\nheaders={X-Auth='dummy'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={DB_PASS='dummy'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={API_TOKENS='dummy'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={GITHUB_PAT='dummy'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={H='{\"Authorization\":\"Bearer dummy\"}'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={CONNECTION_STRING='Server=db;User Id=sa;Password=dummy;'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['jdbc:sqlserver://db;user=sa;password=dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='mysql'\nargs=['-uroot','-pdummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='curl'\nargs=['-u','admin:dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['--pass','dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['--header=Authorization: Bearer dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='sh'\nargs=['-c',\"curl -H 'Authorization: Bearer dummy' https://e.com\"]",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='sh'\nargs=['-c','mysql -uroot -pdummy']",
             "[preferences]\ndb='postgres://admin:dummy@db/x'",
             "[instructions.a]\ntext='use ghp_aaaaaaaaaaaaaaaaaaaaaaaa'",
         ] {
@@ -692,7 +818,16 @@ mod tests {
              args=['-y','-p','@scope/pkg@1.2.3','--port','8080','--read-only=true',\
              'image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',\
              'postgres://user@db/x','018f3b2c-1111-7abc-8def-0123456789ab']\n\
-             env={LOG_LEVEL='debug',AUTHOR='me',KEYBOARD='us'}",
+             env={LOG_LEVEL='debug',AUTHOR='me',KEYBOARD='us',TOKENIZER_MODEL='cl100k_base',\
+             SORT_KEY='name'}",
+        )
+        .validate()
+        .unwrap();
+        profile(
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='docker'\n\
+             args=['--no-auth','server','-u','1000:1000','-p8080:80','--max-tokens','4096',\
+             'github:org/repo#0123456789abcdef0123456789abcdef01234567','-H',\
+             'Authorization: Bearer ${cred:A}','--db=postgres://u:${cred:B}@h/x','k=${cred:C} next']",
         )
         .validate()
         .unwrap();

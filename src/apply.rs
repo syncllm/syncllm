@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
@@ -251,8 +251,22 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Compact JSON text with the original numbers and duplicate keys. It equals
-/// the parsed document only when a rewrite loses nothing.
+/// Digits and exponent without padding, so `1.50` equals `1.5`.
+fn number(text: &str) -> Option<(bool, String, i64)> {
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{}{fraction}", whole.trim_start_matches('-'));
+    let digits = digits.trim_start_matches('0');
+    let short = digits.trim_end_matches('0');
+    let exponent = exponent.parse::<i64>().ok()? - i64::try_from(fraction.len()).ok()?
+        + i64::try_from(digits.len() - short.len()).ok()?;
+    let exponent = if short.is_empty() { 0 } else { exponent };
+    Some((text.starts_with('-'), short.into(), exponent))
+}
+
+/// Compact JSON text with the duplicate keys and with every number that a
+/// rewrite would change. It equals the parsed document only when a rewrite
+/// loses nothing.
 fn normalised(bytes: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut out = String::new();
@@ -262,6 +276,18 @@ fn normalised(bytes: &[u8]) -> Option<String> {
             let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
             out.push_str(&serde_json::to_string(&strings.next()?.ok()?).ok()?);
             rest = &rest[strings.byte_offset()..];
+            continue;
+        }
+        if c == '-' || c.is_ascii_digit() {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
+                .unwrap_or(rest.len());
+            let written = serde_json::from_str::<Value>(&rest[..end])
+                .ok()?
+                .to_string();
+            let same = number(&written) == number(&rest[..end]);
+            out.push_str(if same { &written } else { &rest[..end] });
+            rest = &rest[end..];
             continue;
         }
         if !c.is_ascii_whitespace() {
@@ -365,9 +391,86 @@ impl Root {
         let full = self.dir.join(path);
         match fs::read(&full) {
             Ok(bytes) => Ok(Some((bytes, mode(&fs::metadata(&full)?)))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory
+                ) =>
+            {
+                Ok(None)
+            }
             Err(e) => Err(e).with_context(|| format!("read {}", full.display())),
         }
+    }
+
+    /// The path with the letter case that the disk has. A disk that ignores
+    /// case finds `Notes.md` under the name `notes.md`.
+    fn on_disk(&self, path: &str) -> String {
+        let mut dir = self.dir.clone();
+        let mut out = Vec::new();
+        for part in path.split('/') {
+            let mut name = part.to_string();
+            if fs::symlink_metadata(dir.join(part)).is_ok() {
+                let names: Vec<String> = fs::read_dir(&dir)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .collect();
+                if !names.contains(&name) {
+                    let lower = part.to_lowercase();
+                    let other = names.into_iter().find(|n| n.to_lowercase() == lower);
+                    name = other.unwrap_or(name);
+                }
+            }
+            dir.push(&name);
+            out.push(name);
+        }
+        out.join("/")
+    }
+
+    /// Like `read`, but a file that is on the disk under the name of another
+    /// path in `paths` belongs to that path.
+    fn read_among(&self, path: &str, paths: &BTreeSet<String>) -> Result<Option<(Vec<u8>, u32)>> {
+        let name = self.on_disk(path);
+        if name != path && paths.contains(&name) {
+            return Ok(None);
+        }
+        self.read(path)
+    }
+
+    /// Why no file can be at `path`, when the files in `going` are deleted
+    /// first.
+    fn blocked(&self, path: &str, going: &BTreeSet<String>) -> Option<String> {
+        for (at, _) in path.match_indices('/') {
+            let parent = &path[..at];
+            if self.dir.join(parent).is_file() && !going.contains(parent) {
+                return Some(format!("{parent} is a file"));
+            }
+        }
+        if !self.dir.join(path).is_dir() {
+            return None;
+        }
+        let mut open = vec![path.to_string()];
+        while let Some(dir) = open.pop() {
+            let mut empty = true;
+            for entry in fs::read_dir(self.dir.join(&dir))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                empty = false;
+                let child = format!("{dir}/{}", entry.file_name().to_string_lossy());
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    open.push(child);
+                } else if !going.contains(&child) {
+                    return Some("a directory with other files is there".into());
+                }
+            }
+            if empty {
+                return Some("an empty directory is there".into());
+            }
+        }
+        None
     }
 
     /// Reads a JSON file. The error never quotes the file.
@@ -419,6 +522,11 @@ impl Root {
             .map(|m| (&m.target, m.hash.as_str()))
             .collect();
         let wanted: BTreeSet<Target> = items.iter().map(|i| i.target.clone()).collect();
+        let going: BTreeSet<String> = managed
+            .keys()
+            .filter(|t| matches!(t, Target::File { .. }) && !wanted.contains(t))
+            .map(|t| t.path().to_string())
+            .collect();
         let mut changes = Vec::new();
         let gone = self
             .state
@@ -446,7 +554,16 @@ impl Root {
                 });
                 continue;
             }
-            let before = match self.current(&target) {
+            let blocked = after
+                .as_ref()
+                .and_then(|_| self.blocked(target.path(), &going));
+            let name = self.on_disk(target.path());
+            let current = match blocked {
+                Some(reason) => Err(anyhow::anyhow!(reason)),
+                None if name != target.path() && going.contains(&name) => Ok(None),
+                None => self.current(&target),
+            };
+            let before = match current {
                 Ok(before) => before,
                 Err(e) => {
                     changes.push(Change {
@@ -590,14 +707,17 @@ impl Root {
             return self.save_state();
         }
 
+        let paths: BTreeSet<String> = files.keys().cloned().collect();
         let mut saved = Vec::new();
         for (path, after) in &files {
             saved.push(Saved {
                 path: path.clone(),
-                before: self.read(path)?.map(|(bytes, mode)| SavedFile {
-                    content: STANDARD.encode(bytes),
-                    mode,
-                }),
+                before: self
+                    .read_among(path, &paths)?
+                    .map(|(bytes, mode)| SavedFile {
+                        content: STANDARD.encode(bytes),
+                        mode,
+                    }),
                 after: after.as_ref().map(|(bytes, _)| hex(&Sha256::digest(bytes))),
             });
         }
@@ -608,22 +728,33 @@ impl Root {
         // Private, because a client configuration can hold secrets.
         write_atomic(&self.journal(), &serde_json::to_vec(&snapshot)?, 0o600)?;
 
-        let result = files.iter().try_for_each(|(path, new)| {
-            if self.linked(path) {
-                bail!("{path} became a symbolic link");
-            }
-            match new {
-                Some((bytes, mode)) => write_atomic(&self.dir.join(path), bytes, *mode),
-                None => self.delete(path),
-            }
-        });
+        // Deletes come first: a new path can need the place of an old one.
+        let (deletes, writes): (Vec<_>, Vec<_>) = files.iter().partition(|(_, new)| new.is_none());
+        let result = deletes
+            .into_iter()
+            .chain(writes)
+            .try_for_each(|(path, new)| {
+                if self.linked(path) {
+                    bail!("{path} became a symbolic link");
+                }
+                match new {
+                    Some((bytes, mode)) => write_atomic(&self.dir.join(path), bytes, *mode),
+                    None => self.delete(path),
+                }
+            });
         let result = result.and_then(|()| {
             self.state = state;
             self.save_state()
         });
         if let Err(cause) = result {
             return match self.undo(&self.journal(), false) {
-                Ok(_) => Err(cause.context("apply failed; every file has its old content again")),
+                Ok(undone) if undone.kept.is_empty() => {
+                    Err(cause.context("apply failed; every file has its old content again"))
+                }
+                Ok(undone) => Err(cause.context(format!(
+                    "apply failed and was undone, except for files that another program changed: {}",
+                    undone.kept.join(", ")
+                ))),
                 Err(e) => Err(cause.context(format!(
                     "apply failed and was only partly undone: {e:#}; run `syncllm recover`"
                 ))),
@@ -660,14 +791,16 @@ impl Root {
         Ok(())
     }
 
-    /// Restores the files and the state in a snapshot, then deletes it. It
-    /// touches nothing when a file changed since, unless `strict` is false.
-    fn undo(&mut self, from: &Path, strict: bool) -> Result<Vec<String>> {
+    /// Restores the files and the state in a snapshot, then deletes it. When a
+    /// file changed since, it stays, or with `strict` nothing is restored.
+    fn undo(&mut self, from: &Path, strict: bool) -> Result<Undone> {
         let snapshot: Snapshot = serde_json::from_slice(&fs::read(from)?)?;
-        let mut restore = Vec::new();
-        let mut changed = Vec::new();
+        let paths: BTreeSet<String> = snapshot.files.iter().map(|f| f.path.clone()).collect();
+        let mut deletes = BTreeSet::new();
+        let mut writes = Vec::new();
+        let mut kept = Vec::new();
         for file in &snapshot.files {
-            let now = self.read(&file.path)?;
+            let now = self.read_among(&file.path, &paths)?;
             let now_hash = now.as_ref().map(|(bytes, _)| hex(&Sha256::digest(bytes)));
             let before = match &file.before {
                 Some(b) => Some((STANDARD.decode(&b.content)?, b.mode)),
@@ -677,35 +810,45 @@ impl Root {
                 continue;
             }
             if now_hash != file.after || self.linked(&file.path) {
-                changed.push(file.path.clone());
+                kept.push(file.path.clone());
+            } else if let Some((bytes, mode)) = before {
+                writes.push((file.path.clone(), bytes, mode));
             } else {
-                restore.push((&file.path, before));
+                deletes.insert(file.path.clone());
             }
         }
-        if strict && !changed.is_empty() {
-            bail!("changed since the apply: {}", changed.join(", "));
-        }
-        for (path, before) in &restore {
-            match before {
-                Some((bytes, mode)) => write_atomic(&self.dir.join(path), bytes, *mode)?,
-                None => self.delete(path)?,
+        writes.retain(|(path, ..)| {
+            let free = self.blocked(path, &deletes).is_none();
+            if !free {
+                kept.push(path.clone());
             }
+            free
+        });
+        if strict && !kept.is_empty() {
+            bail!("changed since the apply: {}", kept.join(", "));
         }
-        if !changed.is_empty() {
-            bail!("changed by another program: {}", changed.join(", "));
+        for path in &deletes {
+            self.delete(path)?;
+        }
+        for (path, bytes, mode) in &writes {
+            write_atomic(&self.dir.join(path), bytes, *mode)?;
         }
         self.state = snapshot.state;
         self.save_state()?;
         fs::remove_file(from)?;
-        Ok(restore.into_iter().map(|(path, _)| path.clone()).collect())
+        let mut restored: Vec<String> = deletes.into_iter().collect();
+        restored.extend(writes.into_iter().map(|(path, ..)| path));
+        restored.sort();
+        Ok(Undone { restored, kept })
     }
 
-    /// Undoes an interrupted apply.
-    pub fn recover(&mut self) -> Result<Vec<String>> {
+    /// Undoes an interrupted apply. A file that the user changed since stays,
+    /// and the next plan reports it as a conflict.
+    pub fn recover(&mut self) -> Result<Undone> {
         if !self.interrupted() {
             bail!("no interrupted apply in {}", self.dir.display());
         }
-        self.undo(&self.journal(), true)
+        self.undo(&self.journal(), false)
     }
 
     /// Undoes the last completed apply.
@@ -716,12 +859,19 @@ impl Root {
         if !self.previous().exists() {
             bail!("no earlier apply to go back to");
         }
-        self.undo(&self.previous(), true)
+        Ok(self.undo(&self.previous(), true)?.restored)
     }
 }
 
 fn given_up_identical(before: &Option<Content>, after: &Option<Content>, given_up: bool) -> bool {
     given_up && before.as_ref().map(Content::hash) == after.as_ref().map(Content::hash)
+}
+
+/// The paths that an undo restored, and those that the user changed.
+#[derive(Debug, Serialize)]
+pub struct Undone {
+    pub restored: Vec<String>,
+    pub kept: Vec<String>,
 }
 
 type Outcome = BTreeMap<String, Option<(Vec<u8>, u32)>>;
@@ -961,6 +1111,67 @@ mod tests {
         f.apply(vec![file("a.md", "one")]).unwrap();
     }
 
+    #[test]
+    fn recovery_keeps_an_edit_and_does_not_block() {
+        let f = Fixture::new();
+        f.apply(vec![file("a.md", "one"), file("b.md", "one")])
+            .unwrap();
+        f.apply(vec![file("a.md", "two"), file("b.md", "two")])
+            .unwrap();
+        let root = f.root();
+        fs::rename(root.previous(), root.journal()).unwrap();
+        drop(root);
+        f.write("a.md", "edited");
+
+        let undone = f.root().recover().unwrap();
+        assert_eq!(
+            (undone.restored, undone.kept),
+            (vec!["b.md".into()], vec!["a.md".into()])
+        );
+        assert_eq!(f.text("a.md"), "edited");
+        let mut root = f.root();
+        let items = || vec![file("a.md", "two"), file("b.md", "two")];
+        assert_eq!(root.plan("r", items(), &[]).unwrap().conflicts().count(), 1);
+        let plan = root.plan("r", items(), &["a.md".into()]).unwrap();
+        root.apply(&plan).unwrap();
+        assert_eq!(f.text("a.md"), "two");
+    }
+
+    #[test]
+    fn a_rename_by_case_keeps_the_file() {
+        for new in ["same", "new"] {
+            let f = Fixture::new();
+            f.apply(vec![file("d/Notes.md", "same")]).unwrap();
+            f.apply(vec![file("d/notes.md", new)]).unwrap();
+            assert_eq!(f.text("d/notes.md"), new);
+            assert_eq!(fs::read_dir(f.dir.join("d")).unwrap().count(), 1);
+            f.root().rollback().unwrap();
+            assert_eq!(f.text("d/Notes.md"), "same");
+            assert_eq!(f.root().on_disk("d/Notes.md"), "d/Notes.md");
+            assert!(
+                f.root()
+                    .plan("r", vec![file("d/Notes.md", "same")], &[])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_and_a_directory_can_swap() {
+        let f = Fixture::new();
+        f.apply(vec![file("ref", "x")]).unwrap();
+        f.apply(vec![file("ref/a.md", "y")]).unwrap();
+        f.apply(vec![file("ref", "x")]).unwrap();
+        f.root().rollback().unwrap();
+        assert_eq!(f.text("ref/a.md"), "y");
+
+        f.write("ref/mine.md", "mine");
+        assert!(f.apply(vec![file("ref", "x")]).is_err());
+        assert_eq!(f.text("ref/mine.md"), "mine");
+        assert_eq!(f.text("ref/a.md"), "y");
+    }
+
     #[cfg(unix)]
     #[test]
     fn links_are_never_followed() {
@@ -1018,7 +1229,7 @@ mod tests {
         let f = Fixture::new();
         f.write(
             "c.json",
-            r#"{ "a\u00e9\/": [1, -2.5, true, null, "x \" y"] }"#,
+            r#"{ "a\u00e9\/": [1, -2.5, 1e5, 1.50, 0.0, true, null, "x \" y"] }"#,
         );
         f.apply(vec![entry("one", json!({}))]).unwrap();
     }

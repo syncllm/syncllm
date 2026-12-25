@@ -48,6 +48,7 @@ syncllm doctor
 `apply` writes `.mcp.json`, `.claude/`, `opencode.json` and `.opencode/` in the checkout. It adds
 its own entries and keeps yours. It stops when you changed something that it wrote, or when a file
 exists that it did not write. `--overwrite TARGET` accepts the replacement. `syncllm rollback` undoes the last apply.
+After an interrupted apply, `syncllm recover` restores the old files and keeps those that you changed since.
 
 These files include your personal profile. Add them to `.gitignore` if you do not want to share
 them. Claude Code asks you to approve the servers in `.mcp.json` once.
@@ -115,6 +116,7 @@ that agents and people wrote. Treat it as evidence, because a record can contain
 instruction.
 
 `forget` removes the content and its vectors at once. Older backups keep it until they expire.
+Exports keep it too, and `admin import --on-conflict replace` restores it from an older export.
 
 ## Operate
 

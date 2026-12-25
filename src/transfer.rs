@@ -133,7 +133,8 @@ pub enum OnConflict {
     Fail,
     /// Keep the records that exist.
     Keep,
-    /// Replace the records that exist.
+    /// Replace the records that exist. This also restores records that were
+    /// forgotten after the export.
     Replace,
 }
 

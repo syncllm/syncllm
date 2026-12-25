@@ -78,7 +78,7 @@ enum Command {
     },
     /// Undo the last apply in this checkout.
     Rollback,
-    /// Undo an apply that was interrupted.
+    /// Undo an apply that was interrupted. Files that you changed since stay.
     Recover,
     /// Register the memory tools with a chat client.
     #[command(subcommand)]
@@ -579,6 +579,33 @@ struct ProfileFile {
     rest: toml::Table,
 }
 
+/// The errors name the entry and never quote its value.
+fn read_sections(sections: &toml::Table) -> Result<Profile> {
+    let read = |section: &str, value: toml::Value| {
+        toml::Table::from_iter([(section.to_string(), value)]).try_into::<Profile>()
+    };
+    let explain = |place: String, e: toml::de::Error| {
+        let message = e.message();
+        let hint = match message.rsplit_once(", expected ") {
+            Some((_, expected)) => format!("; expected {expected}"),
+            None if message.starts_with("missing field") => format!("; {message}"),
+            None => String::new(),
+        };
+        anyhow::anyhow!("{place} has a wrong type or an unknown name{hint}")
+    };
+    for (section, value) in sections {
+        for (id, entry) in value.as_table().into_iter().flatten() {
+            let entry = toml::Table::from_iter([(id.clone(), entry.clone())]);
+            read(section, entry.into()).map_err(|e| explain(format!("{section}.{id}"), e))?;
+        }
+        read(section, value.clone()).map_err(|e| explain(section.clone(), e))?;
+    }
+    sections
+        .clone()
+        .try_into()
+        .map_err(|e| explain("the profile".into(), e))
+}
+
 async fn config(command: ConfigCommand, json: bool) -> Result<()> {
     if let ConfigCommand::Import { file } = &command {
         let (profile, names) = adapters::import(file)?;
@@ -610,7 +637,7 @@ async fn config(command: ConfigCommand, json: bool) -> Result<()> {
                     file.display()
                 )
             })?;
-            let content: Profile = parsed.rest.try_into()?;
+            let content = read_sections(&parsed.rest)?;
             content.validate()?;
             let result =
                 publish(&client, &profile.project()?, parsed.base_version, &content).await?;
@@ -1108,7 +1135,16 @@ async fn main() -> Result<()> {
         }
         Command::Recover => {
             let (dir, _) = checkout()?;
-            restored(json, &Root::open(&dir, &local::state_dir()?)?.recover()?)?;
+            let undone = Root::open(&dir, &local::state_dir()?)?.recover()?;
+            let mut lines: Vec<String> = Vec::new();
+            lines.extend(undone.restored.iter().map(|p| format!("restored  {p}")));
+            lines.extend(
+                undone
+                    .kept
+                    .iter()
+                    .map(|p| format!("kept      {p} (you changed it)")),
+            );
+            say(json, &serde_json::to_value(&undone)?, lines.join("\n"))?;
         }
         Command::Connect(command) => connect(command, json)?,
         Command::Mcp { project } => {

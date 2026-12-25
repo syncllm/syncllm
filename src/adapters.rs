@@ -369,6 +369,15 @@ fn import_string(server: &str, key: &str, value: &str, found: &mut BTreeSet<Stri
         return out;
     }
     let key = if key.is_empty() { "value" } else { key };
+    let scheme = ["Bearer ", "Basic "].iter().find(|s| out.starts_with(**s));
+    format!(
+        "{}{}",
+        scheme.unwrap_or(&""),
+        new_reference(server, key, found)
+    )
+}
+
+fn new_reference(server: &str, key: &str, found: &mut BTreeSet<String>) -> String {
     let mut name = format!("{server}_{key}")
         .to_uppercase()
         .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
@@ -376,8 +385,7 @@ fn import_string(server: &str, key: &str, value: &str, found: &mut BTreeSet<Stri
     while found.contains(&name) {
         name.push('X');
     }
-    let scheme = ["Bearer ", "Basic "].iter().find(|s| out.starts_with(**s));
-    let reference = format!("{}${{cred:{name}}}", scheme.unwrap_or(&""));
+    let reference = format!("${{cred:{name}}}");
     found.insert(name);
     reference
 }
@@ -450,22 +458,28 @@ pub fn import(path: &Path) -> Result<(Profile, BTreeSet<String>)> {
         let disabled =
             raw.get("enabled") == Some(&json!(false)) || raw.get("disabled") == Some(&json!(true));
         let mut words = words.into_iter();
-        profile.mcp_servers.insert(
-            id.clone(),
-            McpServer {
-                enabled: !disabled,
-                transport: if url.is_some() {
-                    Transport::Http
-                } else {
-                    Transport::Stdio
-                },
-                command: words.next(),
-                args: words.collect(),
-                env,
-                url,
-                headers,
+        let mut server = McpServer {
+            enabled: !disabled,
+            transport: if url.is_some() {
+                Transport::Http
+            } else {
+                Transport::Stdio
             },
-        );
+            command: words.next(),
+            args: words.collect(),
+            env,
+            url,
+            headers,
+        };
+        // Some credentials show only in the complete entry.
+        for slot in server.credentials() {
+            let reference = new_reference(id, &slot.to_string(), &mut found);
+            if let Some(value) = server.get_mut(&slot) {
+                let flag = if value.starts_with("-p") { "-p" } else { "" };
+                *value = format!("{flag}{reference}");
+            }
+        }
+        profile.mcp_servers.insert(id.clone(), server);
     }
     profile.validate()?;
     Ok((profile, found))
@@ -612,7 +626,13 @@ mod tests {
         let doc = json!({"mcpServers": {
             "a": {"command": "srv --password hunter2", "args": ["postgres://u:hunter2@db/x",
                   "--header", "Authorization: Bearer hunter2", "-H", "Cookie: a=hunter2"],
-                  "env": {"MYSQL_PWD": "hunter2"}},
+                  "env": {"MYSQL_PWD": "hunter2", "DB_PASS": "hunter2", "API_TOKENS": "hunter2",
+                          "H": "{\"Authorization\":\"Bearer hunter2\"}",
+                          "CS": "Server=db;Password=hunter2;", "D": "${PASSWORD:-hunter2}"}},
+            "c": {"command": "mysql", "args": ["-uroot", "-phunter2"]},
+            "d": {"command": "curl", "args": ["-u", "admin:hunter2", "--pass", "hunter2",
+                  "--header=Authorization: Bearer hunter2", "jdbc:x://db;user=sa;password=hunter2"]},
+            "e": {"command": "sh", "args": ["-c", "curl -H 'Authorization: Bearer hunter2' https://e.com"]},
             "b": {"url": "https://e.com/mcp?key=hunter2", "headers": {"Cookie": "s=hunter2"}}
         }});
         fs::write(&path, doc.to_string()).unwrap();
