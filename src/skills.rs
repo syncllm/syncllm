@@ -9,7 +9,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use time::OffsetDateTime;
 
 use crate::{
@@ -270,9 +270,16 @@ pub fn read_dir(root: &Path, source: String, revision: Option<String>) -> ApiRes
 
 /// Stores a version. Uploading the same content again changes nothing.
 pub async fn store(pool: &PgPool, skill: &Skill) -> ApiResult<SkillInfo> {
+    let mut tx = pool.begin().await?;
+    store_in(&mut tx, skill).await?;
+    tx.commit().await?;
+    info(pool, &skill.digest()).await
+}
+
+/// Returns false when the version exists.
+pub async fn store_in(tx: &mut Transaction<'_, Postgres>, skill: &Skill) -> ApiResult<bool> {
     let description = skill.validate()?;
     let digest = skill.digest();
-    let mut tx = pool.begin().await?;
     let inserted = sqlx::query(
         "insert into skill_versions (digest, skill_id, description, source, revision)
          values ($1, $2, $3, $4, $5) on conflict (digest) do nothing",
@@ -282,24 +289,76 @@ pub async fn store(pool: &PgPool, skill: &Skill) -> ApiResult<SkillInfo> {
     .bind(description)
     .bind(&skill.source)
     .bind(&skill.revision)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    if inserted.rows_affected() == 1 {
-        for (path, file) in &skill.files {
-            sqlx::query(
-                "insert into skill_files (digest, path, executable, content)
-                 values ($1, $2, $3, $4)",
-            )
-            .bind(&digest)
-            .bind(path)
-            .bind(file.executable)
-            .bind(&file.content)
-            .execute(&mut *tx)
-            .await?;
-        }
+    if inserted.rows_affected() == 0 {
+        return Ok(false);
     }
-    tx.commit().await?;
-    info(pool, &digest).await
+    for (path, file) in &skill.files {
+        sqlx::query(
+            "insert into skill_files (digest, path, executable, content)
+             values ($1, $2, $3, $4)",
+        )
+        .bind(&digest)
+        .bind(path)
+        .bind(file.executable)
+        .bind(&file.content)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(true)
+}
+
+/// Clones a Git repository and reads the skill in `subdir` at `reference`.
+/// The version records the commit, so a branch that moves changes nothing.
+pub fn read_git(url: &str, reference: &str, subdir: &str) -> ApiResult<Skill> {
+    if !subdir.is_empty() && !safe_path(subdir) {
+        return Err(ApiError::invalid(
+            "the subdirectory must be a relative path",
+        ));
+    }
+    if url.starts_with('-') || reference.starts_with('-') || url.contains("::") {
+        return Err(ApiError::invalid("invalid Git URL or reference"));
+    }
+    if looks_like_secret(url)
+        || url.split_once("://").is_some_and(|(_, r)| {
+            r.split('/')
+                .next()
+                .is_some_and(|host| host.contains(':') && host.contains('@'))
+        })
+    {
+        return Err(ApiError::invalid("the Git URL holds a credential"));
+    }
+    let temp = tempfile::tempdir().map_err(|e| ApiError::invalid(e.to_string()))?;
+    let git = |args: &[&str]| -> ApiResult<String> {
+        let out = std::process::Command::new("git")
+            .current_dir(temp.path())
+            // No hooks and no filters: import must not run code.
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "core.symlinks=true"])
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .output()
+            .map_err(|e| ApiError::invalid(format!("run git: {e}")))?;
+        if !out.status.success() {
+            return Err(ApiError::invalid(format!(
+                "git {} failed: {}",
+                args[0],
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    git(&["init", "--quiet", "."])?;
+    git(&["fetch", "--quiet", "--depth", "1", "--", url, reference])?;
+    let commit = git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?;
+    git(&["checkout", "--quiet", "--detach", &commit])?;
+    let source = if subdir.is_empty() {
+        url.to_string()
+    } else {
+        format!("{url}#{subdir}")
+    };
+    read_dir(&temp.path().join(subdir), source, Some(commit))
 }
 
 /// Lists all versions, newest first, or only the one with `digest`.
