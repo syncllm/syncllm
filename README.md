@@ -36,8 +36,11 @@ behind a proxy that terminates TLS.
 
 ## Connect a computer
 
+Download the binary for your system from the
+[latest release](https://github.com/syncllm/syncllm/releases/latest) and put it on your `PATH`, or
+run `cargo install --git https://github.com/syncllm/syncllm --locked`.
+
 ```sh
-cargo install --path .
 syncllm login https://sync.example.com   # paste the token
 cd ~/dev/shop
 syncllm bind shop                        # creates the project, writes .syncllm.toml
