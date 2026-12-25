@@ -192,6 +192,8 @@ impl Change {
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
     state: State,
+    /// The state that the apply saves at its end.
+    next: State,
     files: Vec<Saved>,
 }
 
@@ -443,14 +445,14 @@ impl Root {
     fn blocked(&self, path: &str, going: &BTreeSet<String>) -> Option<String> {
         for (at, _) in path.match_indices('/') {
             let parent = &path[..at];
-            if self.dir.join(parent).is_file() && !going.contains(parent) {
+            if self.dir.join(parent).is_file() && !going.contains(&self.on_disk(parent)) {
                 return Some(format!("{parent} is a file"));
             }
         }
         if !self.dir.join(path).is_dir() {
             return None;
         }
-        let mut open = vec![path.to_string()];
+        let mut open = vec![self.on_disk(path)];
         while let Some(dir) = open.pop() {
             let mut empty = true;
             for entry in fs::read_dir(self.dir.join(&dir))
@@ -723,6 +725,7 @@ impl Root {
         }
         let snapshot = Snapshot {
             state: self.state.clone(),
+            next: state.clone(),
             files: saved,
         };
         // Private, because a client configuration can hold secrets.
@@ -748,12 +751,12 @@ impl Root {
         });
         if let Err(cause) = result {
             return match self.undo(&self.journal(), false) {
-                Ok(undone) if undone.kept.is_empty() => {
+                Ok(undone) if undone.kept.is_empty() && undone.blocked.is_empty() => {
                     Err(cause.context("apply failed; every file has its old content again"))
                 }
                 Ok(undone) => Err(cause.context(format!(
                     "apply failed and was undone, except for files that another program changed: {}",
-                    undone.kept.join(", ")
+                    [undone.kept, undone.blocked].concat().join(", ")
                 ))),
                 Err(e) => Err(cause.context(format!(
                     "apply failed and was only partly undone: {e:#}; run `syncllm recover`"
@@ -817,14 +820,19 @@ impl Root {
                 deletes.insert(file.path.clone());
             }
         }
+        let mut blocked = Vec::new();
         writes.retain(|(path, ..)| {
-            let free = self.blocked(path, &deletes).is_none();
+            // The disk can hold a kept file under this name in another case.
+            let name = self.on_disk(path);
+            let taken = name != *path && paths.contains(&name) && !deletes.contains(&name);
+            let free = !taken && self.blocked(path, &deletes).is_none();
             if !free {
-                kept.push(path.clone());
+                blocked.push(path.clone());
             }
             free
         });
-        if strict && !kept.is_empty() {
+        if strict && !(kept.is_empty() && blocked.is_empty()) {
+            kept.append(&mut blocked);
             bail!("changed since the apply: {}", kept.join(", "));
         }
         for path in &deletes {
@@ -834,12 +842,31 @@ impl Root {
             write_atomic(&self.dir.join(path), bytes, *mode)?;
         }
         self.state = snapshot.state;
+        // A kept file can hold entries that the undone apply wrote.
+        for new in snapshot.next.managed {
+            let path = new.target.path();
+            if kept.iter().any(|k| k == path)
+                && self
+                    .current(&new.target)
+                    .is_ok_and(|c| c.is_some_and(|c| c.hash() == new.hash))
+            {
+                if snapshot.next.created.contains(path) {
+                    self.state.created.insert(path.to_string());
+                }
+                self.state.managed.retain(|old| old.target != new.target);
+                self.state.managed.push(new);
+            }
+        }
         self.save_state()?;
         fs::remove_file(from)?;
         let mut restored: Vec<String> = deletes.into_iter().collect();
         restored.extend(writes.into_iter().map(|(path, ..)| path));
         restored.sort();
-        Ok(Undone { restored, kept })
+        Ok(Undone {
+            restored,
+            kept,
+            blocked,
+        })
     }
 
     /// Undoes an interrupted apply. A file that the user changed since stays,
@@ -867,11 +894,13 @@ fn given_up_identical(before: &Option<Content>, after: &Option<Content>, given_u
     given_up && before.as_ref().map(Content::hash) == after.as_ref().map(Content::hash)
 }
 
-/// The paths that an undo restored, and those that the user changed.
+/// The paths that an undo restored, those that the user changed, and those
+/// whose place another file has.
 #[derive(Debug, Serialize)]
 pub struct Undone {
     pub restored: Vec<String>,
     pub kept: Vec<String>,
+    pub blocked: Vec<String>,
 }
 
 type Outcome = BTreeMap<String, Option<(Vec<u8>, u32)>>;
@@ -1158,12 +1187,46 @@ mod tests {
     }
 
     #[test]
+    fn recovery_never_overwrites_an_edit_after_a_rename_by_case() {
+        for (old, new) in [("Notes.md", "notes.md"), ("notes.md", "Notes.md")] {
+            let f = Fixture::new();
+            f.apply(vec![file(old, "same")]).unwrap();
+            f.apply(vec![file(new, "other")]).unwrap();
+            let root = f.root();
+            fs::rename(root.previous(), root.journal()).unwrap();
+            drop(root);
+            f.write(new, "edited");
+            f.root().recover().unwrap();
+            assert_eq!(f.text(new), "edited");
+        }
+    }
+
+    #[test]
+    fn recovery_still_owns_entries_in_a_kept_file() {
+        let f = Fixture::new();
+        f.write("c.json", r#"{"z":1}"#);
+        f.apply(vec![entry("one", json!({}))]).unwrap();
+        f.apply(vec![entry("one", json!({})), entry("two", json!({}))])
+            .unwrap();
+        let root = f.root();
+        fs::rename(root.previous(), root.journal()).unwrap();
+        drop(root);
+        f.write("c.json", r#"{"z":2,"servers":{"one":{},"two":{}}}"#);
+        assert_eq!(f.root().recover().unwrap().kept, vec!["c.json"]);
+        f.apply(vec![]).unwrap();
+        assert_eq!(f.text("c.json"), "{\n  \"z\": 2\n}\n");
+    }
+
+    #[test]
     fn a_file_and_a_directory_can_swap() {
         let f = Fixture::new();
         f.apply(vec![file("ref", "x")]).unwrap();
         f.apply(vec![file("ref/a.md", "y")]).unwrap();
         f.apply(vec![file("ref", "x")]).unwrap();
         f.root().rollback().unwrap();
+        assert_eq!(f.text("ref/a.md"), "y");
+        f.apply(vec![file("Ref", "x")]).unwrap();
+        f.apply(vec![file("ref/a.md", "y")]).unwrap();
         assert_eq!(f.text("ref/a.md"), "y");
 
         f.write("ref/mine.md", "mine");

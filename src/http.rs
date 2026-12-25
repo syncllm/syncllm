@@ -343,8 +343,7 @@ async fn publish_config(
     for (id, binding) in &p.profile.skills {
         if !access.can_read_skill(&app.pool, &binding.digest).await? {
             return Err(ApiError::invalid(format!(
-                "skills.{id}: no uploaded version of this skill has digest {:?}",
-                binding.digest
+                "skills.{id}: no uploaded version of this skill has this digest"
             )));
         }
     }

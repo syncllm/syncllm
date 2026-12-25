@@ -1144,6 +1144,8 @@ async fn main() -> Result<()> {
                     .iter()
                     .map(|p| format!("kept      {p} (you changed it)")),
             );
+            let blocked = undone.blocked.iter();
+            lines.extend(blocked.map(|p| format!("skipped   {p} (another file has its place)")));
             say(json, &serde_json::to_value(&undone)?, lines.join("\n"))?;
         }
         Command::Connect(command) => connect(command, json)?,
