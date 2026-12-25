@@ -193,6 +193,7 @@ impl Change {
 struct Snapshot {
     state: State,
     /// The state that the apply saves at its end.
+    #[serde(default)]
     next: State,
     files: Vec<Saved>,
 }
@@ -430,14 +431,15 @@ impl Root {
         out.join("/")
     }
 
-    /// Like `read`, but a file that is on the disk under the name of another
-    /// path in `paths` belongs to that path.
-    fn read_among(&self, path: &str, paths: &BTreeSet<String>) -> Result<Option<(Vec<u8>, u32)>> {
-        let name = self.on_disk(path);
-        if name != path && paths.contains(&name) {
-            return Ok(None);
-        }
-        self.read(path)
+    /// Two names of one file, on a disk that ignores case.
+    fn same_file(&self, a: &str, b: &str) -> bool {
+        a != b
+            && fs::symlink_metadata(self.dir.join(a)).is_ok()
+            && self.on_disk(a) == self.on_disk(b)
+    }
+
+    fn written(&self) -> PathBuf {
+        self.state_dir.join("written")
     }
 
     /// Why no file can be at `path`, when the files in `going` are deleted
@@ -559,10 +561,10 @@ impl Root {
             let blocked = after
                 .as_ref()
                 .and_then(|_| self.blocked(target.path(), &going));
-            let name = self.on_disk(target.path());
+            let renamed = going.iter().any(|g| self.same_file(g, target.path()));
             let current = match blocked {
                 Some(reason) => Err(anyhow::anyhow!(reason)),
-                None if name != target.path() && going.contains(&name) => Ok(None),
+                None if after.is_some() && renamed => Ok(None),
                 None => self.current(&target),
             };
             let before = match current {
@@ -709,17 +711,20 @@ impl Root {
             return self.save_state();
         }
 
-        let paths: BTreeSet<String> = files.keys().cloned().collect();
         let mut saved = Vec::new();
         for (path, after) in &files {
+            // The old name owns the file until the apply deletes it.
+            let renamed = after.is_some()
+                && files
+                    .iter()
+                    .any(|(old, new)| new.is_none() && self.same_file(old, path));
+            let before = if renamed { None } else { self.read(path)? };
             saved.push(Saved {
                 path: path.clone(),
-                before: self
-                    .read_among(path, &paths)?
-                    .map(|(bytes, mode)| SavedFile {
-                        content: STANDARD.encode(bytes),
-                        mode,
-                    }),
+                before: before.map(|(bytes, mode)| SavedFile {
+                    content: STANDARD.encode(bytes),
+                    mode,
+                }),
                 after: after.as_ref().map(|(bytes, _)| hex(&Sha256::digest(bytes))),
             });
         }
@@ -731,6 +736,8 @@ impl Root {
         // Private, because a client configuration can hold secrets.
         write_atomic(&self.journal(), &serde_json::to_vec(&snapshot)?, 0o600)?;
 
+        // Shows which files an interrupted apply reached.
+        let mut written = File::create(self.written())?;
         // Deletes come first: a new path can need the place of an old one.
         let (deletes, writes): (Vec<_>, Vec<_>) = files.iter().partition(|(_, new)| new.is_none());
         let result = deletes
@@ -741,9 +748,10 @@ impl Root {
                     bail!("{path} became a symbolic link");
                 }
                 match new {
-                    Some((bytes, mode)) => write_atomic(&self.dir.join(path), bytes, *mode),
-                    None => self.delete(path),
+                    Some((bytes, mode)) => write_atomic(&self.dir.join(path), bytes, *mode)?,
+                    None => self.delete(path)?,
                 }
+                Ok(writeln!(written, "{path}")?)
             });
         let result = result.and_then(|()| {
             self.state = state;
@@ -798,13 +806,33 @@ impl Root {
     /// file changed since, it stays, or with `strict` nothing is restored.
     fn undo(&mut self, from: &Path, strict: bool) -> Result<Undone> {
         let snapshot: Snapshot = serde_json::from_slice(&fs::read(from)?)?;
-        let paths: BTreeSet<String> = snapshot.files.iter().map(|f| f.path.clone()).collect();
         let mut deletes = BTreeSet::new();
         let mut writes = Vec::new();
         let mut kept = Vec::new();
         for file in &snapshot.files {
-            let now = self.read_among(&file.path, &paths)?;
-            let now_hash = now.as_ref().map(|(bytes, _)| hex(&Sha256::digest(bytes)));
+            let mut now = self.read(&file.path)?;
+            let hash = |bytes: &[u8]| Some(hex(&Sha256::digest(bytes)));
+            let mut now_hash = now.as_ref().and_then(|(bytes, _)| hash(bytes));
+            // After a rename by case, one file answers to two names.
+            let claim = |f: &Saved| {
+                let old = f
+                    .before
+                    .as_ref()
+                    .and_then(|b| STANDARD.decode(&b.content).ok());
+                (
+                    f.after == now_hash,
+                    old.and_then(|b| hash(&b)) == now_hash,
+                    f.after.is_some(),
+                )
+            };
+            if snapshot
+                .files
+                .iter()
+                .any(|f| self.same_file(&f.path, &file.path) && claim(f) > claim(file))
+            {
+                now = None;
+                now_hash = None;
+            }
             let before = match &file.before {
                 Some(b) => Some((STANDARD.decode(&b.content)?, b.mode)),
                 None => None,
@@ -823,8 +851,7 @@ impl Root {
         let mut blocked = Vec::new();
         writes.retain(|(path, ..)| {
             // The disk can hold a kept file under this name in another case.
-            let name = self.on_disk(path);
-            let taken = name != *path && paths.contains(&name) && !deletes.contains(&name);
+            let taken = kept.iter().any(|k| self.same_file(k, path));
             let free = !taken && self.blocked(path, &deletes).is_none();
             if !free {
                 blocked.push(path.clone());
@@ -843,9 +870,11 @@ impl Root {
         }
         self.state = snapshot.state;
         // A kept file can hold entries that the undone apply wrote.
+        let written = fs::read_to_string(self.written()).unwrap_or_default();
         for new in snapshot.next.managed {
             let path = new.target.path();
             if kept.iter().any(|k| k == path)
+                && written.lines().any(|w| w == path)
                 && self
                     .current(&new.target)
                     .is_ok_and(|c| c.is_some_and(|c| c.hash() == new.hash))
@@ -1215,6 +1244,46 @@ mod tests {
         assert_eq!(f.root().recover().unwrap().kept, vec!["c.json"]);
         f.apply(vec![]).unwrap();
         assert_eq!(f.text("c.json"), "{\n  \"z\": 2\n}\n");
+    }
+
+    #[test]
+    fn recovery_does_not_claim_an_entry_that_the_apply_never_wrote() {
+        let f = Fixture::new();
+        f.write("c.json", r#"{"z":1}"#);
+        f.apply(vec![entry("one", json!({}))]).unwrap();
+        let root = f.root();
+        fs::rename(root.previous(), root.journal()).unwrap();
+        fs::write(root.written(), "").unwrap();
+        drop(root);
+        f.write("c.json", r#"{"z":2,"servers":{"one":{}}}"#);
+        f.root().recover().unwrap();
+        f.apply(vec![entry("one", json!({}))]).unwrap();
+        f.apply(vec![]).unwrap();
+        assert!(f.text("c.json").contains("one"));
+    }
+
+    #[test]
+    fn a_directory_that_keeps_its_case_does_not_block() {
+        for text in ["same", "new"] {
+            let f = Fixture::new();
+            f.apply(vec![file("Docs/a.md", "same")]).unwrap();
+            f.write("Docs/mine.md", "mine");
+            f.apply(vec![file("docs/a.md", text)]).unwrap();
+            assert_eq!(f.text("docs/a.md"), text);
+            f.root().rollback().unwrap();
+            assert_eq!(f.text("Docs/a.md"), "same");
+
+            f.apply(vec![file("docs/a.md", text)]).unwrap();
+            f.apply(vec![file("Docs/a.md", "same")]).unwrap();
+            assert_eq!(f.text("Docs/a.md"), "same");
+            let root = f.root();
+            fs::rename(root.previous(), root.journal()).unwrap();
+            drop(root);
+            f.write("Docs/a.md", "edited");
+            f.root().recover().unwrap();
+            assert_eq!(f.text("Docs/a.md"), "edited");
+            assert_eq!(f.text("Docs/mine.md"), "mine");
+        }
     }
 
     #[test]

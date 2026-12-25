@@ -188,16 +188,19 @@ fn secret_name(name: &str) -> bool {
 
 /// `scheme://user:password@host` with a literal password.
 fn url_password(text: &str) -> bool {
-    text.split("://").skip(1).any(|rest| {
+    let schemes = text.split("://");
+    schemes.clone().zip(schemes.skip(1)).any(|(scheme, rest)| {
         let url = rest.split([' ', '"', '\'']).next().unwrap_or("");
         let login = url
             .rsplit_once('@')
             .and_then(|(login, _)| login.split_once(':'));
         login.is_some_and(|(user, password)| {
-            // "host:8080/package@1.2" has a port here.
+            // "http://host:8080/package@1.2" has a port here.
             let after = password.trim_start_matches(|c: char| c.is_ascii_digit());
-            let port = after.len() < password.len() && after.starts_with(['/', '?', '#']);
-            !password.is_empty() && !port && !user.contains(['/', '?', '#'])
+            let port = scheme.to_ascii_lowercase().ends_with("http")
+                || scheme.to_ascii_lowercase().ends_with("https");
+            let port = port && after.len() < password.len() && after.starts_with(['/', '?', '#']);
+            !password.is_empty() && !port && !user.contains(['/', '?', '#', '['])
         })
     })
 }
@@ -300,14 +303,14 @@ fn assigned_credential(text: &str) -> bool {
             .next()
             .unwrap_or("");
         let after = &text[at + 1..];
-        // "auth:app" and "mcp-auth:latest" are ordinary; "X-Auth:abc" is not.
+        // "auth:app", "secrets:read" and "mcp-token:latest" are ordinary.
         let lower = name.to_ascii_lowercase();
         let spaced = after.starts_with([' ', '"', '\'', '\\']) || text[..at].ends_with(quote);
-        let header = lower.starts_with("x-")
-            || ["authorization", "cookie", "password", "api-key", "apikey"]
-                .iter()
-                .any(|word| lower.contains(word));
-        if sign == ":" && !spaced && !header {
+        let common = (lower.ends_with("auth") && !lower.starts_with("x-"))
+            || lower == "secrets"
+            || after.starts_with('/')
+            || after == "latest";
+        if sign == ":" && !spaced && common {
             return false;
         }
         // "--filter key=env" is ordinary; "?key=abc" is not.
@@ -350,7 +353,7 @@ pub fn literal_credential(name: &str, value: &str) -> bool {
 /// The words that hold a password for a known program, such as `mysql -pX`,
 /// `redis-cli -a X` or `curl -u name:X`.
 fn login_credentials(words: &[&str]) -> Vec<usize> {
-    const PROGRAMS: [&str; 9] = [
+    const PROGRAMS: [&str; 10] = [
         "mysql",
         "mariadb",
         "redis-cli",
@@ -360,6 +363,7 @@ fn login_credentials(words: &[&str]) -> Vec<usize> {
         "smbclient",
         "docker",
         "podman",
+        "nerdctl",
     ];
     let mut program = "";
     let mut found = Vec::new();
@@ -369,40 +373,54 @@ fn login_credentials(words: &[&str]) -> Vec<usize> {
         if let Some(known) = PROGRAMS.iter().find(|p| name.starts_with(**p)) {
             program = known;
         }
-        let attached = |flag: &str| word.strip_prefix(flag).filter(|_| !word.starts_with("--"));
+        let attached = |flag: &str| {
+            word.strip_prefix(flag)
+                .filter(|v| !v.is_empty() && !word.starts_with("--"))
+        };
         let value = |flag: &str| {
             let separate = (previous == flag && !word.starts_with('-')).then_some(*word);
             separate.or_else(|| attached(flag))
         };
-        let login = matches!(previous, "-u" | "--user" | "--userpwd" | "--proxy-user");
+        const LOGIN: [&str; 4] = ["-u", "--user", "--userpwd", "--proxy-user"];
+        let login = LOGIN.contains(&previous).then_some(*word).or_else(|| {
+            let (flag, value) = word.split_once('=')?;
+            LOGIN.contains(&flag).then_some(value)
+        });
         let (value, separator) = match program {
             "mysql" | "mariadb" => (attached("-p"), None),
             "sshpass" | "mongo" => (value("-p"), None),
             "redis-cli" => (value("-a"), None),
             "smbclient" => (value("-U"), Some('%')),
-            // A user and a group.
-            "docker" | "podman" => (None, None),
             "curl" if previous == "-b" => (Some(*word), Some('=')),
             "curl" => {
-                // "-sSu name:X" joins several flags.
-                let joined = previous.ends_with('u') && !previous.starts_with("--");
-                let next = (login || (joined && previous.starts_with('-'))).then_some(*word);
-                (next.or_else(|| attached("-u")), Some(':'))
+                // "-sSu name:X" and "-sSuname:X" join several flags.
+                let short = |w: &str| w.starts_with('-') && !w.starts_with("--");
+                let next = (short(previous) && previous.ends_with('u')).then_some(*word);
+                let joined = word.split_once('u').filter(|_| short(word)).map(|w| w.1);
+                (login.or(next).or(joined), Some(':'))
             }
-            _ => (login.then_some(*word), Some(':')),
+            _ => (login, Some(':')),
         };
-        let Some(value) = value.map(|v| v.replace(REFERENCE, "")) else {
-            continue;
-        };
+        let Some(value) = value else { continue };
+        if program == "sshpass" {
+            // The next -p belongs to ssh and is a port.
+            program = "";
+        }
+        let value = value.replace(REFERENCE, "");
         let password = match separator {
             Some(c) => value.split_once(c).map_or("", |(_, password)| password),
             None => &value,
         };
-        // "-p 22", "-p8080:80" and "-u 1000:1000" are ports and user IDs.
-        let numbers = value
-            .split(':')
-            .all(|n| n.len() <= 5 && n.chars().all(|c| c.is_ascii_digit()));
-        if !password.is_empty() && !numbers {
+        // "-p8080:80" and "-u 1000:1000" are ports and user IDs, and a
+        // container can have the user "node:node".
+        let pair = value.split_once(':');
+        let numbers = pair.is_some()
+            && value
+                .split(':')
+                .all(|n| n.len() <= 5 && n.chars().all(|c| c.is_ascii_digit()));
+        let container = matches!(program, "docker" | "podman" | "nerdctl");
+        let group = container && pair.is_some_and(|(user, group)| user == group);
+        if !password.is_empty() && !numbers && !group {
             found.push(i);
         }
     }
@@ -471,7 +489,11 @@ impl McpServer {
                     let flag = i.checked_sub(1).map_or("", |i| self.args[i].as_str());
                     let named = flag.starts_with('-') && !value.starts_with('-');
                     let name = if named { flag } else { "" };
-                    literal_credential(name, value) || logins.contains(&(first_arg + i))
+                    let header = matches!(flag, "-H" | "--header")
+                        && masked(value)
+                            .split_once(':')
+                            .is_some_and(|(name, value)| named_credential(name.trim(), value));
+                    header || literal_credential(name, value) || logins.contains(&(first_arg + i))
                 }
                 Slot::Url => {
                     let after = value.split_once("://").map_or("", |(_, rest)| rest);
@@ -878,6 +900,18 @@ mod tests {
             "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['-H','X-Auth:dummy']",
             "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['postgres://admin:du#dummy@db/x']",
             "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['postgres://admin:du/dummy@db/x']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['--header','Private-Token:dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['--header','Custom-Auth:dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['api_key:dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={CFG='client_secret:dummy'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='mysql'\nargs=['-uroot','-p12345']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='redis-cli'\nargs=['-a','48213']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='sshpass'\nargs=['-p','48213']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['--user=admin:dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['-u=admin:dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='docker'\nargs=['run','-i','mcp/es','-u','admin:dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='curl'\nargs=['-sSuadmin:dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['postgres://admin:12#dummy@db/x']",
             "[preferences]\ndb='postgres://admin:dummy@db/x'",
             "[instructions.a]\ntext='use ghp_aaaaaaaaaaaaaaaaaaaaaaaa'",
         ] {
@@ -907,6 +941,8 @@ mod tests {
             ),
             ("sshpass", "'-p','${cred:P}','ssh','-p','22','host'"),
             ("mysql", "'-uroot','-p${cred:P}','-P3306'"),
+            ("nerdctl", "'run','-u','node:node','org/mcp-token:latest'"),
+            ("x", "'http://[::1]:8080/pkg@1.2'"),
             (
                 "x",
                 "'http://localhost:8080/pkg@1.2','https://e.com/@scope/a:b'",
