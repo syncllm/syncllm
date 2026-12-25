@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use syncllm::{
     auth::{self, NewToken, Operation},
-    http,
+    http, memory,
     ops::App,
 };
 use tokio_util::sync::CancellationToken;
@@ -30,6 +30,9 @@ impl Service {
     async fn start(pool: PgPool) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        for project in ["a", "b", "shop"] {
+            memory::ensure_project(&pool, project).await.unwrap();
+        }
         let router = http::router(
             App::new(pool.clone()),
             vec!["127.0.0.1".into()],
@@ -281,12 +284,22 @@ async fn bad_input_gets_a_structured_error(pool: PgPool) {
     assert_eq!(err["code"], "unknown_project");
     let mut keyed = note("a", "x");
     keyed["idempotency_key"] = "k".repeat(20_000).into();
-    for body in [note("a", "x\0"), note(&"p".repeat(20_000), "x"), keyed] {
+    for body in [note("a", "x\0"), keyed] {
         let (status, _) = s.post(&t, "/v1/memory/remember", body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
+    let long = "p".repeat(20_000);
+    let (status, _) = s.publish(&t, Some(&long), 0, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = s.get(&t, "/v1/config?project=%00").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, err) = s.post(&t, "/v1/memory/remember", note("nope", "x")).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a write must not create a project"
+    );
+    assert_eq!(err["code"], "unknown_project");
     let (status, _) = s.post(&t, "/v1/memory/nope", json!({})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = s

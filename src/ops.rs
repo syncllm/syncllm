@@ -28,7 +28,8 @@ pub struct App {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Remember {
-    /// Project name. Leave it out for a personal record.
+    /// Leave it out to use the project of this client. Never guess a name:
+    /// list_projects returns the valid ones.
     pub project: Option<String>,
     /// Set to true to store a personal record that is not tied to a project.
     #[serde(default)]
@@ -52,6 +53,8 @@ pub struct Remember {
 #[serde(deny_unknown_fields)]
 pub struct Recall {
     pub query: String,
+    /// Leave it out to use the project of this client. Never guess a name:
+    /// list_projects returns the valid ones.
     pub project: Option<String>,
     /// Set to true to include personal records.
     #[serde(default)]
@@ -81,7 +84,9 @@ fn default_budget() -> usize {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Handoff {
-    pub project: String,
+    /// Leave it out to use the project of this client. Never guess a name:
+    /// list_projects returns the valid ones.
+    pub project: Option<String>,
     /// What the work must achieve.
     pub objective: String,
     /// Work that is done. Say for each item whether it was verified.
@@ -99,7 +104,9 @@ pub struct Handoff {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Resume {
-    pub project: String,
+    /// Leave it out to use the project of this client. Never guess a name:
+    /// list_projects returns the valid ones.
+    pub project: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -187,7 +194,7 @@ impl App {
             ));
         }
         let scope = access
-            .scope(&self.pool, r.project.as_deref(), r.personal, true)
+            .scope(&self.pool, r.project.as_deref(), r.personal)
             .await?;
         let saved = memory::remember(
             &self.pool,
@@ -209,7 +216,7 @@ impl App {
     async fn recall(&self, access: &Access, r: Recall) -> ApiResult<Value> {
         access.require(Operation::MemoryRead)?;
         let scope = access
-            .scope(&self.pool, r.project.as_deref(), r.personal, false)
+            .scope(&self.pool, r.project.as_deref(), r.personal)
             .await?;
         let recall = memory::recall(
             &self.pool,
@@ -227,6 +234,9 @@ impl App {
     }
 
     async fn handoff(&self, access: &Access, h: Handoff) -> ApiResult<Value> {
+        if h.project.is_none() {
+            return Err(ApiError::invalid("name a project"));
+        }
         if h.objective.trim().is_empty() {
             return Err(ApiError::invalid("objective is empty"));
         }
@@ -246,7 +256,7 @@ impl App {
         self.remember(
             access,
             Remember {
-                project: Some(h.project),
+                project: h.project,
                 personal: false,
                 kind: Kind::Handoff,
                 content,
@@ -261,7 +271,10 @@ impl App {
 
     async fn resume(&self, access: &Access, r: Resume) -> ApiResult<Value> {
         access.require(Operation::MemoryRead)?;
-        let project = access.project(&self.pool, &r.project, false).await?;
+        let name = r
+            .project
+            .ok_or_else(|| ApiError::invalid("name a project"))?;
+        let project = access.project(&self.pool, &name, false).await?;
         let latest = memory::latest_handoff(&self.pool, project).await?;
         Ok(json!({ "handoff": latest }))
     }
@@ -269,7 +282,7 @@ impl App {
     async fn forget(&self, access: &Access, f: Forget) -> ApiResult<Value> {
         access.require(Operation::MemoryWrite)?;
         let scope = access
-            .scope(&self.pool, f.project.as_deref(), f.personal, false)
+            .scope(&self.pool, f.project.as_deref(), f.personal)
             .await?;
         if !memory::forget(&self.pool, scope, f.id).await? {
             return Err(ApiError::not_found(format!(

@@ -61,7 +61,7 @@ impl ApiError {
     pub fn unknown_project(name: &str) -> Self {
         Self::new(
             "unknown_project",
-            format!("project {name:?} does not exist"),
+            format!("project {name:?} does not exist; `syncllm bind` creates a project"),
             false,
         )
     }

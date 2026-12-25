@@ -7,8 +7,8 @@ MCP servers and skills in one place, and brings them to each coding agent or cha
 
 | Client | Memory tools | Instructions | MCP servers | Skills | Tested version |
 |---|---|---|---|---|---|
-| Claude Code | yes | yes | yes | yes | 2.1.358 (registration only) |
-| OpenCode | yes | yes | yes | yes | 1.18.35 |
+| Claude Code | yes | yes | yes | yes | 2.1.358 |
+| OpenCode | yes | yes | yes | yes | 1.18.35 (connection and files) |
 | Claude Desktop | yes | no | no | no | not tested in the app |
 
 One installation serves one owner. There are no team roles.
@@ -39,7 +39,7 @@ behind a proxy that terminates TLS.
 cargo install --path .
 syncllm login https://sync.example.com   # paste the token
 cd ~/dev/shop
-syncllm bind shop                        # writes .syncllm.toml
+syncllm bind shop                        # creates the project, writes .syncllm.toml
 syncllm diff                             # shows each change
 syncllm apply
 syncllm doctor

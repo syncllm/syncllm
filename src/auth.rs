@@ -63,7 +63,8 @@ impl Access {
         Err(ApiError::forbidden_project())
     }
 
-    /// Resolves a project name. Only unrestricted tokens may create projects.
+    /// Resolves a project name. Only unrestricted tokens may create projects,
+    /// and only by a publish: an agent that guesses a name must get an error.
     pub async fn project(&self, pool: &PgPool, name: &str, create: bool) -> ApiResult<Uuid> {
         if self.all_projects {
             let id = if create {
@@ -85,7 +86,6 @@ impl Access {
         pool: &PgPool,
         project: Option<&str>,
         personal: bool,
-        create: bool,
     ) -> ApiResult<Scope> {
         if project.is_none() && !personal {
             return Err(ApiError::invalid(
@@ -97,7 +97,7 @@ impl Access {
         }
         Ok(Scope {
             project: match project {
-                Some(name) => Some(self.project(pool, name, create).await?),
+                Some(name) => Some(self.project(pool, name, false).await?),
                 None => None,
             },
             include_personal: personal,

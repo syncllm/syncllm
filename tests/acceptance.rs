@@ -276,6 +276,7 @@ async fn configuration_reaches_both_clients_and_respects_local_edits(pool: PgPoo
 async fn a_handoff_moves_between_clients_and_projects_stay_apart(pool: PgPool) {
     let w = World::new(&pool).await;
     let shop = w.dir("shop");
+    w.ok(&w.dir("other"), &["bind", "other"]);
     w.ok(&shop, &["bind", "shop"]);
     w.ok(&shop, &["bind", "shop"]);
 
@@ -288,7 +289,7 @@ async fn a_handoff_moves_between_clients_and_projects_stay_apart(pool: PgPool) {
             json!({"name": "remember", "arguments": {
                 "kind": "decision", "content": "Orders use Stripe webhooks", "source": "docs/pay.md"}}),
             json!({"name": "handoff", "arguments": {
-                "project": "shop", "objective": "Ship refunds", "remaining": ["UI"],
+                "objective": "Ship refunds", "remaining": ["UI"],
                 "source": "claude-code"}}),
             json!({"name": "remember", "arguments": {
                 "project": "other", "kind": "decision", "content": "Stripe is not used",

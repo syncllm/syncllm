@@ -177,6 +177,14 @@ async fn observe(State(limits): State<Limits>, request: Request, next: Next) -> 
         .extensions()
         .get::<MatchedPath>()
         .map_or("unmatched".to_string(), |p| p.as_str().to_string());
+    // The operation names are a fixed set, so they are safe labels.
+    let route = match route.strip_suffix("{operation}") {
+        Some(base) => ops::OPERATIONS
+            .iter()
+            .find(|op| request.uri().path().strip_prefix(base) == Some(**op))
+            .map_or(route.clone(), |op| format!("{base}{op}")),
+        None => route,
+    };
     let request_id = Uuid::now_v7();
     let probe = matches!(route.as_str(), "/healthz" | "/readyz");
     let permit = limits.in_flight.clone().try_acquire_owned();
