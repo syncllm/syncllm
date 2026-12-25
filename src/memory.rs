@@ -1,5 +1,6 @@
-use std::{collections::HashMap, fmt, str::FromStr, sync::Arc};
+use std::{collections::HashMap, fmt, str::FromStr, sync::Arc, time::Duration};
 
+use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row, postgres::PgRow};
 use time::OffsetDateTime;
@@ -28,7 +29,7 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Decision,
@@ -113,7 +114,7 @@ pub struct NewMemory {
     pub idempotency_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Lexical,
@@ -257,6 +258,18 @@ pub async fn remember(pool: &PgPool, new: NewMemory) -> Result<Memory> {
     Memory::from_row(&row)
 }
 
+pub async fn latest_handoff(pool: &PgPool, project: Uuid) -> Result<Option<Memory>> {
+    let row = sqlx::query(&format!(
+        "select {COLUMNS} from memories
+         where project_id = $1 and kind = 'handoff' and {LIVE}
+         order by created_at desc, id desc limit 1"
+    ))
+    .bind(project)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(Memory::from_row).transpose()
+}
+
 /// Removes the content and its vector, and keeps a content-free marker for
 /// stale clients.
 pub async fn forget(pool: &PgPool, scope: Scope, id: Uuid) -> Result<bool> {
@@ -350,6 +363,9 @@ pub async fn index_pending(
     Ok(stored)
 }
 
+/// A loaded service answers with lexical results after this delay.
+const EMBED_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Candidates taken from each retriever before hybrid fusion.
 const CANDIDATES: i64 = 50;
 
@@ -380,8 +396,9 @@ pub async fn recall(
         (_, None) => Err(Some("no embedding model is loaded".to_string())),
         (_, Some(e)) => {
             let (e2, text) = (e.clone(), query.text.clone());
-            blocking(move || e2.embed_query(&text))
+            tokio::time::timeout(EMBED_TIMEOUT, blocking(move || e2.embed_query(&text)))
                 .await
+                .unwrap_or_else(|_| Err(Error::Embedding("the model is too busy".into())))
                 .and_then(|v| check_dimension(&v).map(|()| (v, e.model())))
                 .map_err(|err| Some(err.to_string()))
         }
@@ -495,6 +512,19 @@ async fn count_unindexed(pool: &PgPool, scope: Scope, model: &str) -> Result<i64
     .bind(model)
     .bind(scope.project)
     .bind(scope.include_personal)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
+pub async fn count_all_unindexed(pool: &PgPool, model: &str) -> Result<i64> {
+    let count = sqlx::query_scalar(&format!(
+        "select count(*) from memories m
+         where {LIVE} and not exists (
+             select 1 from memory_embeddings e where e.memory_id = m.id and e.model = $1
+         )"
+    ))
+    .bind(model)
     .fetch_one(pool)
     .await?;
     Ok(count)
