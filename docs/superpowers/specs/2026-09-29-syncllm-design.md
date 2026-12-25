@@ -1,6 +1,6 @@
 # SyncLLM v1 design
 
-Status: proposed design for review; no implementation yet.
+Status: implemented for v1. `apply` configures a checkout; it does not change client files in the home directory, except the Claude Desktop registration.
 
 ## Purpose and agreed direction
 
