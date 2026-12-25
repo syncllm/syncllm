@@ -15,6 +15,7 @@ use crate::{
     apply::{Content, Item, Target},
     config::{
         McpServer, Part, Profile, RESERVED_SERVER, Resolved, Transport, literal_credential, parts,
+        valid_id,
     },
     skills::Skill,
 };
@@ -320,6 +321,16 @@ pub fn translate(request: &Request<'_>) -> (Vec<Item>, Vec<Report>) {
             let Some(skill) = skills.get(&binding.value.digest) else {
                 continue;
             };
+            let extra = skill.client_specific_fields();
+            if !extra.is_empty() {
+                report(
+                    Severity::Note,
+                    format!(
+                        "skill {id} has fields that clients can treat differently: {}",
+                        extra.join(", ")
+                    ),
+                );
+            }
             for (path, f) in &skill.files {
                 items.push(file(
                     format!("{base}/{id}/{path}"),
@@ -357,9 +368,14 @@ fn import_string(server: &str, key: &str, value: &str, found: &mut BTreeSet<Stri
     if !literal_credential(key, &out) {
         return out;
     }
-    let name = format!("{server}_{key}")
+    let key = if key.is_empty() { "value" } else { key };
+    let mut name = format!("{server}_{key}")
         .to_uppercase()
         .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    // Two different values must not share one name.
+    while found.contains(&name) {
+        name.push('X');
+    }
     let scheme = ["Bearer ", "Basic "].iter().find(|s| out.starts_with(**s));
     let reference = format!("{}${{cred:{name}}}", scheme.unwrap_or(&""));
     found.insert(name);
@@ -399,10 +415,12 @@ pub fn import(path: &Path) -> Result<(Profile, BTreeSet<String>)> {
                     for v in list {
                         let raw_arg = v.as_str().unwrap_or_default();
                         // `--token=x` and `--token x` name the credential.
-                        if let Some((name, value)) = raw_arg.split_once('=') {
-                            let name = name.trim_start_matches('-');
-                            let value = text(name, &json!(value))?;
-                            words.push(format!("{}={value}", raw_arg.split_once('=').unwrap().0));
+                        let assignment = raw_arg
+                            .split_once('=')
+                            .filter(|(name, _)| valid_id(name.trim_start_matches('-')));
+                        if let Some((name, value)) = assignment {
+                            let value = text(name.trim_start_matches('-'), &json!(value))?;
+                            words.push(format!("{name}={value}"));
                             flag.clear();
                         } else if raw_arg.starts_with('-') {
                             words.push(raw_arg.to_string());
@@ -590,5 +608,20 @@ mod tests {
         assert_eq!(profile.mcp_servers["db"].env["HOST"], "${cred:DB_HOST}");
         assert_eq!(profile.mcp_servers.len(), 2);
         assert_eq!(found.len(), 5);
+
+        let doc = json!({"mcpServers": {
+            "a": {"command": "srv --password hunter2", "args": ["postgres://u:hunter2@db/x",
+                  "--header", "Authorization: Bearer hunter2", "-H", "Cookie: a=hunter2"],
+                  "env": {"MYSQL_PWD": "hunter2"}},
+            "b": {"url": "https://e.com/mcp?key=hunter2", "headers": {"Cookie": "s=hunter2"}}
+        }});
+        fs::write(&path, doc.to_string()).unwrap();
+        let (profile, _) = import(&path).unwrap();
+        let text = toml::to_string(&profile).unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert_eq!(
+            profile.mcp_servers["b"].url.as_deref(),
+            Some("${cred:B_URL}")
+        );
     }
 }

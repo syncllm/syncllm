@@ -104,6 +104,26 @@ impl Access {
         })
     }
 
+    /// The skill library belongs to the owner. Other tokens see only the
+    /// versions that a profile in their projects uses.
+    pub async fn can_read_skill(&self, pool: &PgPool, digest: &str) -> ApiResult<bool> {
+        if self.personal {
+            return Ok(true);
+        }
+        Ok(sqlx::query_scalar(
+            "select exists (
+                 select 1 from config_revisions c, jsonb_each(c.profile -> 'skills') s
+                 where s.value ->> 'digest' = $1
+                   and c.project_id is not null and ($2 or c.project_id = any($3))
+             )",
+        )
+        .bind(digest)
+        .bind(self.all_projects)
+        .bind(&self.projects)
+        .fetch_one(pool)
+        .await?)
+    }
+
     pub async fn visible_projects(&self, pool: &PgPool) -> ApiResult<Vec<Project>> {
         let rows = sqlx::query_as::<_, (Uuid, String)>(
             "select id, name from projects where $1 or id = any($2) order by name",

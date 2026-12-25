@@ -142,19 +142,53 @@ pub fn valid_skill_id(id: &str) -> bool {
 
 fn secret_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase().replace(['-', '_'], "");
-    [
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "apikey",
-        "accesskey",
-        "privatekey",
-        "authorization",
-        "credential",
-    ]
-    .iter()
-    .any(|word| name.contains(word))
+    let setting = ["tokens", "tokenlimit", "tokenttl", "tokenfile"]
+        .iter()
+        .any(|word| name.ends_with(word));
+    !setting
+        && (name.ends_with("auth")
+            || name.ends_with("key")
+            || name.ends_with("pwd")
+            || [
+                "token",
+                "secret",
+                "password",
+                "passwd",
+                "passphrase",
+                "apikey",
+                "authorization",
+                "credential",
+                "cookie",
+                "signature",
+            ]
+            .iter()
+            .any(|word| name.contains(word)))
+}
+
+/// `scheme://user:password@host` with a literal password.
+fn url_password(text: &str) -> bool {
+    text.split("://").skip(1).any(|rest| {
+        let authority = rest.split(['/', '?', '#', ' ']).next().unwrap_or("");
+        authority
+            .rsplit_once('@')
+            .and_then(|(user, _)| user.split_once(':'))
+            .is_some_and(|(_, password)| !password.is_empty())
+    })
+}
+
+/// A long random word, such as a token in a URL path. Digests are public.
+fn opaque_word(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == ':' || c == '_'))
+        .filter(|word| !word.starts_with("sha256:"))
+        .flat_map(|word| word.split(':'))
+        .any(|word| {
+            let has = |f: fn(&char) -> bool| word.chars().any(|c| f(&c));
+            let digits = has(char::is_ascii_digit);
+            let hex = word.len() >= 32 && word.chars().all(|c| c.is_ascii_hexdigit());
+            let mixed =
+                word.len() >= 24 && has(char::is_ascii_uppercase) && has(char::is_ascii_lowercase);
+            digits && (hex || mixed)
+        })
 }
 
 /// Detects well-known credential formats in literal text.
@@ -175,6 +209,7 @@ pub fn looks_like_secret(text: &str) -> bool {
         ("syncllm_", 40),
     ];
     text.contains("-----BEGIN ")
+        || url_password(text)
         || text
             .split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
             .any(|word| {
@@ -184,28 +219,54 @@ pub fn looks_like_secret(text: &str) -> bool {
             })
 }
 
-/// True when `value`, stored under `name`, seems to hold a literal credential.
-pub fn literal_credential(name: &str, value: &str) -> bool {
-    let literal: String = parts(value)
+/// The text of `value` without its references.
+fn literal_text(value: &str) -> String {
+    parts(value)
         .unwrap_or_else(|_| vec![Part::Text(value)])
         .into_iter()
         .filter_map(|p| match p {
             Part::Text(text) => Some(text),
             _ => None,
         })
-        .collect();
-    if looks_like_secret(&literal) {
-        return true;
-    }
+        .collect()
+}
+
+fn named_credential(name: &str, value: &str) -> bool {
+    let literal = literal_text(value);
     let literal = literal.trim();
     let literal = ["Bearer", "Basic", "token"]
         .iter()
         .find_map(|scheme| literal.strip_prefix(scheme))
         .unwrap_or(literal)
         .trim();
-    // MAX_TOKENS=4096 is a setting.
-    let setting = literal.len() <= 8 && literal.chars().all(|c| c.is_ascii_digit());
-    secret_name(name) && !literal.is_empty() && !setting && !matches!(literal, "true" | "false")
+    secret_name(name) && !literal.is_empty() && !matches!(literal, "true" | "false")
+}
+
+/// True when `value`, stored under `name`, seems to hold a literal credential.
+/// It knows common names and formats; it cannot prove that a value is public.
+pub fn literal_credential(name: &str, value: &str) -> bool {
+    let literal = literal_text(value);
+    if looks_like_secret(&literal) || opaque_word(&literal) || named_credential(name, value) {
+        return true;
+    }
+    // "Authorization: Bearer x" as one argument.
+    if value
+        .split_once(':')
+        .is_some_and(|(name, value)| valid_id(name) && named_credential(name, value))
+    {
+        return true;
+    }
+    // "?key=x&sig=y", "--token=x", and "--token x" inside a shell command.
+    let mut flag = "";
+    value.split([' ', '?', '&', '\n']).any(|word| {
+        let (name, value) = match word.split_once('=') {
+            Some(pair) => pair,
+            None if word.starts_with('-') => ("", ""),
+            None => (flag, word),
+        };
+        flag = if word.starts_with('-') { word } else { "" };
+        named_credential(name, value)
+    })
 }
 
 impl McpServer {
@@ -261,32 +322,25 @@ impl McpServer {
                 return secret(&field);
             }
         }
-        let mut flag = "";
-        for (i, arg) in self.args.iter().enumerate() {
-            let (name, value) = match arg.split_once('=') {
-                Some((name, value)) => (name, value),
-                None if arg.starts_with('-') => (flag, ""),
-                None => (flag, arg.as_str()),
-            };
-            if literal_credential(name, value) {
-                return secret(&format!("args[{i}]"));
+        for (i, pair) in self.args.windows(2).enumerate() {
+            if pair[0].starts_with('-')
+                && !pair[1].starts_with('-')
+                && literal_credential(&pair[0], &pair[1])
+            {
+                return secret(&format!("args[{}]", i + 1));
             }
-            flag = if arg.starts_with('-') { arg } else { "" };
         }
         if let Some(url) = &self.url {
-            if !url.starts_with("https://") && !url.starts_with("http://") {
+            // A complete URL can be a credential.
+            if !["https://", "http://", "${cred:"]
+                .iter()
+                .any(|start| url.starts_with(start))
+            {
                 return Err("url must start with https:// or http://".into());
             }
             let after = url.split_once("://").map_or("", |(_, rest)| rest);
             if after.split(['/', '?']).next().unwrap_or("").contains('@') {
                 return secret("url");
-            }
-            let query = url.split_once('?').map_or("", |(_, q)| q);
-            for pair in query.split('&') {
-                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-                if literal_credential(name, value) {
-                    return secret("url");
-                }
             }
         }
         Ok(())
@@ -482,6 +536,24 @@ pub struct Resolved {
     pub skills: BTreeMap<String, Effective<SkillBinding>>,
 }
 
+impl Resolved {
+    /// The CLI writes files from this value, so it does not trust the service.
+    pub fn validate(&self) -> ApiResult<()> {
+        fn values<T: Clone>(map: &BTreeMap<String, Effective<T>>) -> BTreeMap<String, T> {
+            map.iter()
+                .map(|(id, e)| (id.clone(), e.value.clone()))
+                .collect()
+        }
+        Profile {
+            preferences: values(&self.preferences),
+            instructions: values(&self.instructions),
+            mcp_servers: values(&self.mcp_servers),
+            skills: values(&self.skills),
+        }
+        .validate()
+    }
+}
+
 fn merge<T: Clone>(
     personal: &BTreeMap<String, T>,
     project: &BTreeMap<String, T>,
@@ -590,6 +662,19 @@ mod tests {
             "[mcp_servers.a]\ntransport='http'\nurl='https://example.com/?api_key=hunter2'",
             "[mcp_servers.a]\ntransport='http'\nurl='https://e.com'\nheaders={Authorization='Bearer hunter2'}",
             "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['{file:/etc/passwd}']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={DATABASE_URL='postgres://admin:dummy@db/x'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['postgres://admin:dummy@db/x']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nargs=['--header','Authorization: Bearer dummy']",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={MYSQL_PWD='dummy'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={PASSPHRASE='dummy'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='x'\nenv={PASSWORD='12345678'}",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='srv --password dummy'",
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='sh'\nargs=['-c','srv --token dummy']",
+            "[mcp_servers.a]\ntransport='http'\nurl='https://e.com/mcp?key=dummy'",
+            "[mcp_servers.a]\ntransport='http'\nurl='https://e.com/Ab3dEf6hIj9kLm2nOp5qRs8t/mcp'",
+            "[mcp_servers.a]\ntransport='http'\nurl='https://e.com'\nheaders={Cookie='a=dummy'}",
+            "[mcp_servers.a]\ntransport='http'\nurl='https://e.com'\nheaders={X-Auth='dummy'}",
+            "[preferences]\ndb='postgres://admin:dummy@db/x'",
             "[instructions.a]\ntext='use ghp_aaaaaaaaaaaaaaaaaaaaaaaa'",
         ] {
             assert!(profile(toml).validate().is_err(), "{toml}");
@@ -601,6 +686,16 @@ mod tests {
         ] {
             profile(toml).validate().unwrap();
         }
+        // Ordinary settings must not need a reference.
+        profile(
+            "[mcp_servers.a]\ntransport='stdio'\ncommand='npx'\n\
+             args=['-y','-p','@scope/pkg@1.2.3','--port','8080','--read-only=true',\
+             'image@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',\
+             'postgres://user@db/x','018f3b2c-1111-7abc-8def-0123456789ab']\n\
+             env={LOG_LEVEL='debug',AUTHOR='me',KEYBOARD='us'}",
+        )
+        .validate()
+        .unwrap();
     }
 
     #[test]

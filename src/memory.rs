@@ -165,8 +165,10 @@ const LIVE: &str = "deleted_at is null and superseded_by is null";
 
 pub async fn ensure_project(pool: &PgPool, name: &str) -> Result<Uuid> {
     let name = name.trim();
-    if name.is_empty() {
-        return Err(Error::Invalid("project name is empty".into()));
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "a project name has 1 to 100 printable characters".into(),
+        ));
     }
     let id = sqlx::query_scalar(
         "insert into projects (id, name) values ($1, $2)
@@ -182,6 +184,9 @@ pub async fn ensure_project(pool: &PgPool, name: &str) -> Result<Uuid> {
 
 /// Looks a project up without creating it, so a typo in a read is an error.
 pub async fn find_project(pool: &PgPool, name: &str) -> Result<Uuid> {
+    if name.contains('\0') {
+        return Err(Error::UnknownProject(name.into()));
+    }
     sqlx::query_scalar("select id from projects where name = $1")
         .bind(name.trim())
         .fetch_optional(pool)
@@ -205,6 +210,16 @@ pub async fn remember(pool: &PgPool, new: NewMemory) -> Result<Memory> {
         return Err(Error::Invalid(format!(
             "source exceeds {MAX_SOURCE_CHARS} characters"
         )));
+    }
+
+    if new
+        .idempotency_key
+        .as_ref()
+        .is_some_and(|k| k.is_empty() || k.len() > 200)
+    {
+        return Err(Error::Invalid(
+            "an idempotency key has 1 to 200 bytes".into(),
+        ));
     }
 
     let mut tx = pool.begin().await?;

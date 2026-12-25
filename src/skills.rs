@@ -70,7 +70,7 @@ pub struct SkillInfo {
 
 /// Paths are written below a skill root on other machines, so accept only
 /// plain relative paths.
-fn safe_path(path: &str) -> bool {
+pub fn safe_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 512
         && !path.contains(['\\', ':'])
@@ -164,6 +164,28 @@ impl Skill {
             Some(_) => bad("the description exceeds 1024 characters".into()),
             None => bad("the frontmatter has no description".into()),
         }
+    }
+
+    /// Frontmatter fields outside the portable Agent Skills format.
+    pub fn client_specific_fields(&self) -> Vec<String> {
+        const PORTABLE: [&str; 6] = [
+            "name",
+            "description",
+            "license",
+            "compatibility",
+            "metadata",
+            "allowed-tools",
+        ];
+        let text = self.files.get("SKILL.md").map_or(String::new(), |f| {
+            String::from_utf8_lossy(&f.content).into()
+        });
+        text.lines()
+            .skip(1)
+            .take_while(|l| l.trim_end() != "---")
+            .filter(|l| !l.starts_with([' ', '\t', '#', '-']))
+            .filter_map(|l| Some(l.split_once(':')?.0.trim().to_string()))
+            .filter(|field| !PORTABLE.contains(&field.as_str()))
+            .collect()
     }
 
     pub fn digest(&self) -> String {

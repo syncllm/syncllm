@@ -279,6 +279,14 @@ async fn bad_input_gets_a_structured_error(pool: PgPool) {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(err["code"], "unknown_project");
+    let mut keyed = note("a", "x");
+    keyed["idempotency_key"] = "k".repeat(20_000).into();
+    for body in [note("a", "x\0"), note(&"p".repeat(20_000), "x"), keyed] {
+        let (status, _) = s.post(&t, "/v1/memory/remember", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (status, _) = s.get(&t, "/v1/config?project=%00").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = s.post(&t, "/v1/memory/nope", json!({})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = s
@@ -420,10 +428,28 @@ async fn skills_are_immutable_and_pinned(pool: PgPool) {
         .publish(&t, Some("a"), 0, bind("other", &skill.digest()))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Tokens without personal access cannot use the library by digest.
+    let other = s.token(&ALL, &["other"], false).await;
+    let path = format!("/v1/skills/{}", skill.digest());
+    let upload = serde_json::to_value(&skill).unwrap();
+    assert_eq!(
+        s.post(&other, "/v1/skills", upload).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(s.get(&other, &path).await.0, StatusCode::NOT_FOUND);
+    let (status, _) = s
+        .publish(&other, Some("other"), 0, bind("pdf", &skill.digest()))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
     let (status, _) = s
         .publish(&t, Some("a"), 0, bind("pdf", &skill.digest()))
         .await;
     assert_eq!(status, StatusCode::OK);
+    let in_a = s.token(&ALL, &["a"], false).await;
+    assert_eq!(s.get(&in_a, &path).await.0, StatusCode::OK);
+    assert_eq!(s.get(&other, &path).await.0, StatusCode::NOT_FOUND);
 }
 
 #[sqlx::test(migrator = "syncllm::MIGRATOR")]

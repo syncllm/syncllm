@@ -35,7 +35,7 @@ use crate::{
     error::{ApiError, ApiResult},
     mcp::{Backend, Memory},
     memory,
-    ops::App,
+    ops::{self, App},
     skills::{self, Skill},
 };
 
@@ -261,7 +261,10 @@ type RawBody = Result<Bytes, BytesRejection>;
 /// Axum's own rejections are plain text; this keeps errors structured.
 fn body<T: serde::de::DeserializeOwned>(bytes: RawBody) -> ApiResult<T> {
     let bytes = bytes.map_err(|e| ApiError::invalid(e.body_text()))?;
-    serde_json::from_slice(&bytes).map_err(|e| ApiError::invalid(e.to_string()))
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|e| ApiError::invalid(e.to_string()))?;
+    ops::reject_nul(&value)?;
+    serde_json::from_value(value).map_err(|e| ApiError::invalid(e.to_string()))
 }
 
 async fn memory_operation(
@@ -328,6 +331,15 @@ async fn publish_config(
     access.require(Operation::ConfigWrite)?;
     let p: Publish = body(bytes)?;
     p.profile.validate()?;
+    // Without this check, a token could bind an unknown digest to read it.
+    for (id, binding) in &p.profile.skills {
+        if !access.can_read_skill(&app.pool, &binding.digest).await? {
+            return Err(ApiError::invalid(format!(
+                "skills.{id}: no uploaded version of this skill has digest {:?}",
+                binding.digest
+            )));
+        }
+    }
     let scope = config_scope(&app, &access, p.project.as_deref(), true).await?;
     let version =
         config::publish(&app.pool, scope, p.parent, &p.profile, &access.token_name).await?;
@@ -373,18 +385,20 @@ async fn upload_skill(
     bytes: RawBody,
 ) -> ApiResult<Json<skills::SkillInfo>> {
     access.require(Operation::ConfigWrite)?;
+    access.require_personal()?;
     let skill: Skill = body(bytes)?;
     Ok(Json(skills::store(&app.pool, &skill).await?))
 }
 
-/// The digest comes from a profile that the caller can read, and it cannot be
-/// guessed, so it needs no scope check.
 async fn read_skill(
     State(app): State<App>,
     Extension(access): Extension<Access>,
     Path(digest): Path<String>,
 ) -> ApiResult<Json<Skill>> {
     access.require(Operation::ConfigRead)?;
+    if digest.contains('\0') || !access.can_read_skill(&app.pool, &digest).await? {
+        return Err(ApiError::not_found("no such skill version"));
+    }
     Ok(Json(skills::load(&app.pool, &digest).await?))
 }
 

@@ -40,6 +40,9 @@ use uuid::Uuid;
 #[derive(Parser)]
 #[command(name = "syncllm", version)]
 struct Cli {
+    /// Print JSON.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -181,8 +184,6 @@ enum ConfigCommand {
     Explain {
         #[arg(long)]
         project: Option<String>,
-        #[arg(long)]
-        json: bool,
     },
     History {
         #[command(flatten)]
@@ -212,10 +213,7 @@ enum SkillCommand {
         #[arg(long, default_value = "", requires = "git_ref")]
         path: String,
     },
-    List {
-        #[arg(long)]
-        json: bool,
-    },
+    List,
 }
 
 #[derive(Subcommand)]
@@ -336,9 +334,6 @@ struct ApplyArgs {
     /// Replace this conflicting target. Use the name that `diff` prints.
     #[arg(long, value_name = "TARGET")]
     overwrite: Vec<String>,
-    /// Print JSON.
-    #[arg(long)]
-    json: bool,
 }
 
 impl Database {
@@ -448,11 +443,28 @@ async fn publish(
     project: &Option<String>,
     parent: i32,
     profile: &Profile,
-) -> Result<()> {
+) -> Result<Value> {
     let body = json!({ "project": project, "parent": parent, "profile": profile });
-    let result: Value = client.send(Method::PUT, "/v1/config", Some(&body)).await?;
-    println!("published version {}", result["version"]);
+    Ok(client.send(Method::PUT, "/v1/config", Some(&body)).await?)
+}
+
+/// Prints the value as JSON, or the text for people.
+fn say(json: bool, value: &Value, text: String) -> Result<()> {
+    if json {
+        return print(value);
+    }
+    println!("{text}");
     Ok(())
+}
+
+fn published(json: bool, result: &Value) -> Result<()> {
+    let text = format!("published version {}", result["version"]);
+    say(json, result, text)
+}
+
+fn restored(json: bool, paths: &[String]) -> Result<()> {
+    let lines: Vec<String> = paths.iter().map(|p| format!("restored  {p}")).collect();
+    say(json, &json!({ "restored": paths }), lines.join("\n"))
 }
 
 async fn resolved(client: &Client, project: &str) -> Result<Resolved> {
@@ -483,12 +495,13 @@ async fn plan(client: &Client, args: &ApplyArgs) -> Result<(Root, Plan, Vec<adap
     let (dir, checkout) = checkout()?;
     let name = current_name(client, &checkout).await?;
     let resolved = resolved(client, &name).await?;
+    resolved.validate()?;
     let mut versions = BTreeMap::new();
-    for binding in resolved.skills.values().filter(|s| s.value.enabled) {
+    for (id, binding) in resolved.skills.iter().filter(|(_, s)| s.value.enabled) {
         let digest = &binding.value.digest;
         let skill: Skill = client.get(&format!("/v1/skills/{digest}")).await?;
         skill.validate()?;
-        if skill.digest() != *digest {
+        if skill.digest() != *digest || skill.id != *id {
             bail!("skill {} does not match its digest", skill.id);
         }
         versions.insert(digest.clone(), skill);
@@ -566,7 +579,7 @@ struct ProfileFile {
     rest: toml::Table,
 }
 
-async fn config(command: ConfigCommand) -> Result<()> {
+async fn config(command: ConfigCommand, json: bool) -> Result<()> {
     if let ConfigCommand::Import { file } = &command {
         let (profile, names) = adapters::import(file)?;
         print!("{}", toml::to_string_pretty(&profile)?);
@@ -588,13 +601,22 @@ async fn config(command: ConfigCommand) -> Result<()> {
         ConfigCommand::Publish { profile, file } => {
             let text =
                 fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
-            let parsed: ProfileFile = toml::from_str(&text)
-                .context("read the profile; start from `syncllm config pull`")?;
+            // The full error quotes the line, which can hold a credential.
+            let parsed: ProfileFile = toml::from_str(&text).map_err(|e| {
+                let at = e.span().map_or(0, |span| span.start);
+                let line = text[..at.min(text.len())].matches('\n').count() + 1;
+                anyhow::anyhow!(
+                    "{} line {line} is not valid; start from `syncllm config pull`",
+                    file.display()
+                )
+            })?;
             let content: Profile = parsed.rest.try_into()?;
             content.validate()?;
-            publish(&client, &profile.project()?, parsed.base_version, &content).await?;
+            let result =
+                publish(&client, &profile.project()?, parsed.base_version, &content).await?;
+            published(json, &result)?;
         }
-        ConfigCommand::Explain { project, json } => {
+        ConfigCommand::Explain { project } => {
             let resolved = resolved(&client, &project_or_bound(project)?).await?;
             if json {
                 return print(&resolved);
@@ -636,6 +658,9 @@ async fn config(command: ConfigCommand) -> Result<()> {
             let query = [("project", profile.project()?)];
             let history: Vec<HistoryEntry> =
                 client.get(&path("/v1/config/history", &query)?).await?;
+            if json {
+                return print(&history);
+            }
             for h in history {
                 println!("{:>5}  {}  {}", h.version, h.created_at, h.published_by);
             }
@@ -644,14 +669,15 @@ async fn config(command: ConfigCommand) -> Result<()> {
             let project = profile.project()?;
             let old = read_profile(&client, &project, Some(version)).await?;
             let latest = read_profile(&client, &project, None).await?;
-            publish(&client, &project, latest.version, &old.profile).await?;
+            let result = publish(&client, &project, latest.version, &old.profile).await?;
+            published(json, &result)?;
         }
         ConfigCommand::Import { .. } => unreachable!("handled above"),
     }
     Ok(())
 }
 
-async fn skill(command: SkillCommand) -> Result<()> {
+async fn skill(command: SkillCommand, json: bool) -> Result<()> {
     let client = local::client()?;
     match command {
         SkillCommand::Add {
@@ -672,9 +698,10 @@ async fn skill(command: SkillCommand) -> Result<()> {
             let info: SkillInfo = client
                 .send(Method::POST, "/v1/skills", Some(&skill))
                 .await?;
-            println!("[skills.{}]\ndigest = \"{}\"", info.id, info.digest);
+            let text = format!("[skills.{}]\ndigest = \"{}\"", info.id, info.digest);
+            say(json, &serde_json::to_value(&info)?, text)?;
         }
-        SkillCommand::List { json } => {
+        SkillCommand::List => {
             let list: Vec<SkillInfo> = client.get("/v1/skills").await?;
             if json {
                 return print(&list);
@@ -699,7 +726,7 @@ fn desktop_dir() -> Result<PathBuf> {
     })
 }
 
-fn connect(command: ConnectCommand) -> Result<()> {
+fn connect(command: ConnectCommand, json: bool) -> Result<()> {
     let ConnectCommand::ClaudeDesktop {
         project,
         config_dir,
@@ -727,21 +754,31 @@ fn connect(command: ConnectCommand) -> Result<()> {
     }
     let mut root = Root::open(&dir, &local::state_dir()?)?;
     let plan = root.plan("connect", items, &[])?;
-    show(&plan, &[], false, true)?;
+    show(&plan, &[], json, true)?;
     stop_on_conflict(&plan);
     root.apply(&plan)?;
-    println!("restart Claude Desktop to load the change");
+    if !json {
+        println!("restart Claude Desktop to load the change");
+        println!(
+            "unsupported (claude-desktop): instructions, skills and other MCP servers are not configured; only the memory tools are"
+        );
+    }
     Ok(())
 }
 
-async fn doctor() -> Result<()> {
+async fn doctor(json: bool) -> Result<()> {
     let mut failed = false;
-    let mut check = |name: &str, result: Result<String>| match result {
-        Ok(detail) => println!("ok    {name}: {detail}"),
-        Err(e) => {
-            failed = true;
-            println!("fail  {name}: {e:#}");
+    let mut results = Vec::new();
+    let mut check = |name: &str, result: Result<String>| {
+        let (status, detail) = match result {
+            Ok(detail) => ("ok", detail),
+            Err(e) => ("fail", format!("{e:#}")),
+        };
+        failed |= status == "fail";
+        if !json {
+            println!("{status:<5} {name}: {detail}");
         }
+        results.push(json!({ "check": name, "status": status, "detail": detail }));
     };
     let service = async {
         let me: Value = local::client()?.get("/v1/whoami").await?;
@@ -761,7 +798,7 @@ async fn doctor() -> Result<()> {
     };
     check("syncllm on PATH", on_path("syncllm"));
     match local::find_checkout(&std::env::current_dir()?) {
-        Ok(None) => println!("skip  checkout: this directory has no project"),
+        Ok(None) => check("checkout", Ok("none in this directory".into())),
         Err(e) => check("checkout", Err(e)),
         Ok(Some((dir, c))) => {
             check(
@@ -788,6 +825,9 @@ async fn doctor() -> Result<()> {
                 },
             );
         }
+    }
+    if json {
+        print(&results)?;
     }
     if failed {
         std::process::exit(1);
@@ -1003,7 +1043,8 @@ async fn run_eval(db: &Database, model: &Model, corpus: &Path, cases: &Path) -> 
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    match Cli::parse().command {
+    let Cli { json, command } = Cli::parse();
+    match command {
         Command::Login { url } => {
             if io::stdin().is_terminal() {
                 eprintln!("paste the token, then press Enter and Ctrl-D");
@@ -1012,9 +1053,9 @@ async fn main() -> Result<()> {
             io::stdin().take(1024).read_to_string(&mut token)?;
             let me: Value = Client::new(&url, &token)?.get("/v1/whoami").await?;
             local::save_login(&url, &token)?;
-            println!("logged in with token {}", me["token"]);
+            say(json, &me, format!("logged in with token {}", me["token"]))?;
         }
-        Command::Doctor => doctor().await?,
+        Command::Doctor => doctor(json).await?,
         Command::Bind { project, clients } => {
             let client = local::client()?;
             let me: Value = client.get("/v1/whoami").await?;
@@ -1039,40 +1080,37 @@ async fn main() -> Result<()> {
                 clients: clients.into_iter().collect::<BTreeSet<_>>(),
             };
             local::save_checkout(&dir, &checkout)?;
-            println!("{} uses project {}", dir.display(), checkout.project);
+            let text = format!("{} uses project {}", dir.display(), checkout.project);
+            say(json, &serde_json::to_value(&checkout)?, text)?;
         }
-        Command::Config(command) => config(command).await?,
-        Command::Skill(command) => skill(command).await?,
+        Command::Config(command) => config(command, json).await?,
+        Command::Skill(command) => skill(command, json).await?,
         Command::Diff { apply } => {
             let (_, plan, reports) = plan(&local::client()?, &apply).await?;
-            show(&plan, &reports, apply.json, true)?;
+            show(&plan, &reports, json, true)?;
             if plan.conflicts().next().is_some() {
                 std::process::exit(1);
             }
         }
         Command::Apply { apply } => {
             let (mut root, plan, reports) = plan(&local::client()?, &apply).await?;
-            show(&plan, &reports, apply.json, false)?;
+            show(&plan, &reports, json, false)?;
             stop_on_conflict(&plan);
             let changed = !plan.is_empty();
             root.apply(&plan)?;
-            if changed && !apply.json {
+            if changed && !json {
                 println!("restart open client sessions to load the change");
             }
         }
         Command::Rollback => {
             let (dir, _) = checkout()?;
-            for path in Root::open(&dir, &local::state_dir()?)?.rollback()? {
-                println!("restored  {path}");
-            }
+            restored(json, &Root::open(&dir, &local::state_dir()?)?.rollback()?)?;
         }
         Command::Recover => {
             let (dir, _) = checkout()?;
-            for path in Root::open(&dir, &local::state_dir()?)?.recover()? {
-                println!("restored  {path}");
-            }
+            restored(json, &Root::open(&dir, &local::state_dir()?)?.recover()?)?;
         }
-        Command::Connect(command) => connect(command)?,
+        Command::Connect(command) => connect(command, json)?,
         Command::Mcp { project } => {
             let server = Memory {
                 backend: Backend::Remote(local::client()?),

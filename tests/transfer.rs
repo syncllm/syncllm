@@ -131,3 +131,28 @@ async fn damaged_files_change_nothing(pool: PgPool) {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+#[sqlx::test(migrator = "syncllm::MIGRATOR")]
+async fn replace_keeps_a_newer_correction(pool: PgPool) {
+    let old = memory::remember(&pool, new(None, "Old fact"))
+        .await
+        .unwrap();
+    let file = dump(&pool).await;
+    let correction = NewMemory {
+        supersedes: Some(old.id),
+        ..new(None, "New fact")
+    };
+    memory::remember(&pool, correction).await.unwrap();
+    let corrected = dump(&pool).await;
+    transfer::import(&pool, &file[..], OnConflict::Replace)
+        .await
+        .unwrap();
+    let after = String::from_utf8(dump(&pool).await).unwrap();
+    assert_eq!(
+        after.matches("\"superseded_by\":null").count(),
+        String::from_utf8(corrected)
+            .unwrap()
+            .matches("\"superseded_by\":null")
+            .count()
+    );
+}

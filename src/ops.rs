@@ -136,6 +136,23 @@ fn to_value(value: impl Serialize) -> ApiResult<Value> {
     serde_json::to_value(value).map_err(|e| ApiError::invalid(e.to_string()))
 }
 
+/// PostgreSQL cannot store this character.
+pub fn reject_nul(value: &Value) -> ApiResult<()> {
+    let bad = match value {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(items) => return items.iter().try_for_each(reject_nul),
+        Value::Object(map) => {
+            map.values().try_for_each(reject_nul)?;
+            map.keys().any(|k| k.contains('\0'))
+        }
+        _ => false,
+    };
+    if bad {
+        return Err(ApiError::invalid("text contains a NUL character"));
+    }
+    Ok(())
+}
+
 impl App {
     pub fn new(pool: PgPool) -> Self {
         App {
@@ -146,6 +163,7 @@ impl App {
     }
 
     pub async fn call(&self, access: &Access, operation: &str, input: Value) -> ApiResult<Value> {
+        reject_nul(&input)?;
         match operation {
             "remember" => self.remember(access, parse(input)?).await,
             "recall" => self.recall(access, parse(input)?).await,

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::skills::hex;
+use crate::skills::{hex, safe_path};
 
 /// Something SyncLLM can own. Paths are relative with forward slashes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -131,6 +131,9 @@ pub struct Change {
     pub target: Target,
     #[serde(flatten)]
     pub action: Action,
+    /// The existing content was not written by SyncLLM.
+    #[serde(skip)]
+    foreign: bool,
     #[serde(skip)]
     before: Option<Content>,
     #[serde(skip)]
@@ -164,6 +167,10 @@ impl Change {
     pub fn diff(&self) -> Option<String> {
         if matches!(self.action, Action::Unchanged | Action::Conflict(_)) {
             return None;
+        }
+        // --overwrite accepts the loss, but it does not ask to print the value.
+        if self.foreign {
+            return Some("(replaces your version; a rollback restores it)\n".into());
         }
         let text = |c: &Option<Content>| match c {
             None => Some(String::new()),
@@ -242,6 +249,27 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     temp.persist(path)
         .with_context(|| format!("replace {}", path.display()))?;
     Ok(())
+}
+
+/// Compact JSON text with the original numbers and duplicate keys. It equals
+/// the parsed document only when a rewrite loses nothing.
+fn normalised(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if c == '"' {
+            let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            out.push_str(&serde_json::to_string(&strings.next()?.ok()?).ok()?);
+            rest = &rest[strings.byte_offset()..];
+            continue;
+        }
+        if !c.is_ascii_whitespace() {
+            out.push(c);
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    Some(out)
 }
 
 fn lookup<'a>(doc: &'a Value, keys: &[String]) -> Option<&'a Value> {
@@ -348,7 +376,12 @@ impl Root {
             return Ok(None);
         };
         match serde_json::from_slice(&bytes) {
-            Ok(value @ Value::Object(_)) => Ok(Some(value)),
+            Ok(value @ Value::Object(_)) => {
+                if normalised(&bytes) != Some(value.to_string()) {
+                    bail!("{path} has duplicate keys or numbers that a rewrite would change");
+                }
+                Ok(Some(value))
+            }
             _ => bail!("{path} is not a plain JSON object"),
         }
     }
@@ -400,9 +433,13 @@ impl Root {
         {
             let known = managed.get(&target).copied();
             let given_up = overwrite.contains(&target.to_string());
+            if !safe_path(target.path()) {
+                bail!("refusing the path {:?}", target.path());
+            }
             if self.linked(target.path()) {
                 changes.push(Change {
                     target,
+                    foreign: true,
                     action: Action::Conflict("the path goes through a symbolic link".into()),
                     before: None,
                     after,
@@ -414,6 +451,7 @@ impl Root {
                 Err(e) => {
                     changes.push(Change {
                         target,
+                        foreign: true,
                         action: Action::Conflict(e.to_string()),
                         before: None,
                         after,
@@ -437,6 +475,10 @@ impl Root {
             changes.push(Change {
                 target,
                 action,
+                // Giving a target up also hands over identical content.
+                foreign: before.is_some()
+                    && !ours
+                    && !given_up_identical(&before, &after, given_up),
                 before,
                 after,
             });
@@ -458,9 +500,12 @@ impl Root {
         {
             let (path, keys) = match &change.target {
                 Target::File { path } => {
+                    // Keep the user's read and write permissions.
+                    let base = self.read(path)?.map_or(0o644, |(_, mode)| mode & 0o666);
                     let new = match &change.after {
                         Some(Content::Bytes { bytes, executable }) => {
-                            Some((bytes.clone(), if *executable { 0o755 } else { 0o644 }))
+                            let run = if *executable { (base & 0o444) >> 2 } else { 0 };
+                            Some((bytes.clone(), base | run))
                         }
                         _ => None,
                     };
@@ -528,6 +573,8 @@ impl Root {
             managed: plan
                 .changes
                 .iter()
+                // Identical content that the user wrote stays the user's.
+                .filter(|c| c.action != Action::Unchanged || !c.foreign)
                 .filter_map(|c| {
                     Some(Managed {
                         target: c.target.clone(),
@@ -671,6 +718,10 @@ impl Root {
         }
         self.undo(&self.previous(), true)
     }
+}
+
+fn given_up_identical(before: &Option<Content>, after: &Option<Content>, given_up: bool) -> bool {
+    given_up && before.as_ref().map(Content::hash) == after.as_ref().map(Content::hash)
 }
 
 type Outcome = BTreeMap<String, Option<(Vec<u8>, u32)>>;
@@ -877,6 +928,7 @@ mod tests {
                 .into_iter()
                 .map(|i| Change {
                     target: i.target,
+                    foreign: false,
                     action: Action::Create,
                     before: None,
                     after: Some(i.content),
@@ -929,6 +981,82 @@ mod tests {
         f.write("c.json", "{ // note\n }");
         assert!(f.apply(vec![entry("one", json!({}))]).is_err());
         assert_eq!(f.text("c.json"), "{ // note\n }");
+    }
+
+    #[test]
+    fn identical_content_of_the_user_is_never_deleted() {
+        let f = Fixture::new();
+        f.write("a.md", "same");
+        f.write("c.json", r#"{"servers":{"one":{"k":1}}}"#);
+        let items = || vec![file("a.md", "same"), entry("one", json!({"k": 1}))];
+        f.apply(items()).unwrap();
+        f.apply(vec![]).unwrap();
+        assert_eq!(f.text("a.md"), "same");
+        assert!(f.text("c.json").contains("one"));
+
+        // The user can hand it over.
+        let mut root = f.root();
+        let plan = root.plan("r", items(), &["a.md".into()]).unwrap();
+        root.apply(&plan).unwrap();
+        drop(root);
+        f.apply(vec![]).unwrap();
+        assert!(!f.exists("a.md") && f.exists("c.json"));
+    }
+
+    #[test]
+    fn a_rewrite_that_would_lose_data_is_a_conflict() {
+        for doc in [
+            r#"{"n":123456789012345678901234567890}"#,
+            r#"{"n":0.1000000000000000000001}"#,
+            r#"{"n":1,"n":2}"#,
+        ] {
+            let f = Fixture::new();
+            f.write("c.json", doc);
+            assert!(f.apply(vec![entry("one", json!({}))]).is_err(), "{doc}");
+            assert_eq!(f.text("c.json"), doc);
+        }
+        let f = Fixture::new();
+        f.write(
+            "c.json",
+            r#"{ "a\u00e9\/": [1, -2.5, true, null, "x \" y"] }"#,
+        );
+        f.apply(vec![entry("one", json!({}))]).unwrap();
+    }
+
+    #[test]
+    fn overwrite_does_not_print_the_old_value() {
+        let f = Fixture::new();
+        f.write("c.json", r#"{"servers":{"one":{"token":"private"}}}"#);
+        let plan = f
+            .root()
+            .plan(
+                "r",
+                vec![entry("one", json!({}))],
+                &["c.json#servers.one".into()],
+            )
+            .unwrap();
+        assert!(!plan.changes[0].diff().unwrap().contains("private"));
+    }
+
+    #[test]
+    fn unsafe_paths_are_refused() {
+        let f = Fixture::new();
+        assert!(f.apply(vec![file("a/../../x.md", "x")]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_keeps_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        f.apply(vec![file("a.md", "one")]).unwrap();
+        let path = f.dir.join("a.md");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        f.apply(vec![file("a.md", "two")]).unwrap();
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

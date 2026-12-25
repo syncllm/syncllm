@@ -300,9 +300,10 @@ pub async fn import(pool: &PgPool, input: impl BufRead, mode: OnConflict) -> Res
     }
     let mapped = |id: Option<Uuid>| id.map(|id| project_ids[&id]);
 
+    let in_file: HashSet<Uuid> = import.memories.iter().map(|m| m.id).collect();
     let mut written = Vec::new();
     for m in &import.memories {
-        let m = MemoryRow {
+        let mut m = MemoryRow {
             project_id: mapped(m.project_id),
             ..m.clone()
         };
@@ -312,6 +313,15 @@ pub async fn import(pool: &PgPool, input: impl BufRead, mode: OnConflict) -> Res
         .bind(m.id)
         .fetch_optional(&mut *tx)
         .await?;
+        // A correction that is newer than the file stays in force.
+        if let (OnConflict::Replace, Some(newer), None) = (
+            mode,
+            existing.as_ref().and_then(|e| e.superseded_by),
+            m.superseded_by,
+        ) && !in_file.contains(&newer)
+        {
+            m.superseded_by = Some(newer);
+        }
         match existing {
             Some(e) if e == m => summary.unchanged += 1,
             Some(_) if mode == OnConflict::Fail => {
