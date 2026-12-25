@@ -1,0 +1,302 @@
+[
+  {
+    "id": "h01",
+    "tag": "exact",
+    "project": "shopfront",
+    "include_personal": false,
+    "query": "SameSite=Lax",
+    "expected": [
+      "s11"
+    ]
+  },
+  {
+    "id": "h02",
+    "tag": "exact",
+    "project": "shopfront",
+    "include_personal": false,
+    "query": "FTS5 Algolia",
+    "expected": [
+      "s12"
+    ]
+  },
+  {
+    "id": "h03",
+    "tag": "exact",
+    "project": "shopfront",
+    "include_personal": false,
+    "query": "PR #142",
+    "expected": [
+      "s7"
+    ]
+  },
+  {
+    "id": "h04",
+    "tag": "exact",
+    "project": "shopfront",
+    "include_personal": false,
+    "query": "KV namespace FLAGS",
+    "expected": [
+      "s10"
+    ]
+  },
+  {
+    "id": "h05",
+    "tag": "exact",
+    "project": "ledger",
+    "include_personal": false,
+    "query": "rust_decimal rounding",
+    "expected": [
+      "l4"
+    ]
+  },
+  {
+    "id": "h06",
+    "tag": "exact",
+    "project": "ledger",
+    "include_personal": false,
+    "query": "Argon2 API keys",
+    "expected": [
+      "l12"
+    ]
+  },
+  {
+    "id": "h07",
+    "tag": "exact",
+    "project": "ledger",
+    "include_personal": false,
+    "query": "nrt region",
+    "expected": [
+      "l1"
+    ]
+  },
+  {
+    "id": "h08",
+    "tag": "exact",
+    "project": "kansai-clinic",
+    "include_personal": false,
+    "query": "pg_bigm",
+    "expected": [
+      "k4"
+    ]
+  },
+  {
+    "id": "h09",
+    "tag": "question",
+    "project": "shopfront",
+    "include_personal": false,
+    "query": "what do we use to send emails to a customer after an order?",
+    "expected": [
+      "s9"
+    ]
+  },
+  {
+    "id": "h10",
+    "tag": "question",
+    "project": "shopfront",
+    "include_personal": false,
+    "query": "how do we use images in the shop and where do the originals go?",
+    "expected": [
+      "s4"
+    ]
+  },
+  {
+    "id": "h11",
+    "tag": "question",
+    "project": "shopfront",
+    "include_personal": false,
+    "query": "which icons can I use in the storefront?",
+    "expected": [
+      "s5"
+    ]
+  },
+  {
+    "id": "h12",
+    "tag": "question",
+    "project": "ledger",
+    "include_personal": false,
+    "query": "what do we use to write logs and what must every line include?",
+    "expected": [
+      "l10"
+    ]
+  },
+  {
+    "id": "h13",
+    "tag": "question",
+    "project": "ledger",
+    "include_personal": false,
+    "query": "why does the deploy fail when migrations run?",
+    "expected": [
+      "l11"
+    ]
+  },
+  {
+    "id": "h14",
+    "tag": "question",
+    "project": "ledger",
+    "include_personal": false,
+    "query": "what is used to run the job that runs every night?",
+    "expected": [
+      "l9"
+    ]
+  },
+  {
+    "id": "h15",
+    "tag": "question",
+    "project": "ledger",
+    "include_personal": false,
+    "query": "how do we use locks with the pool?",
+    "expected": [
+      "l6"
+    ]
+  },
+  {
+    "id": "h16",
+    "tag": "question",
+    "project": "shopfront",
+    "include_personal": true,
+    "query": "what do I use for a new web project by default?",
+    "expected": [
+      "p3"
+    ]
+  },
+  {
+    "id": "h17",
+    "tag": "paraphrase",
+    "project": "shopfront",
+    "include_personal": false,
+    "query": "toggle a function on for some visitors",
+    "expected": [
+      "s10"
+    ]
+  },
+  {
+    "id": "h18",
+    "tag": "paraphrase",
+    "project": "shopfront",
+    "include_personal": false,
+    "query": "too many placeholders in one statement",
+    "expected": [
+      "s6"
+    ]
+  },
+  {
+    "id": "h19",
+    "tag": "paraphrase",
+    "project": "ledger",
+    "include_personal": false,
+    "query": "undo a table change that went wrong",
+    "expected": [
+      "l5"
+    ]
+  },
+  {
+    "id": "h20",
+    "tag": "paraphrase",
+    "project": "ledger",
+    "include_personal": false,
+    "query": "compile errors on the build server about SQL",
+    "expected": [
+      "l3"
+    ]
+  },
+  {
+    "id": "h21",
+    "tag": "paraphrase",
+    "project": "kansai-clinic",
+    "include_personal": false,
+    "query": "privacy of people who visit the clinic",
+    "expected": [
+      "k3"
+    ]
+  },
+  {
+    "id": "h22",
+    "tag": "paraphrase",
+    "project": "shopfront",
+    "include_personal": true,
+    "query": "style for git history entries",
+    "expected": [
+      "p2"
+    ]
+  },
+  {
+    "id": "h23",
+    "tag": "paraphrase",
+    "project": "ledger",
+    "include_personal": true,
+    "query": "connect to the database on my laptop",
+    "expected": [
+      "p4"
+    ]
+  },
+  {
+    "id": "h24",
+    "tag": "ja",
+    "project": "shopfront",
+    "include_personal": false,
+    "query": "注文確認メールの送信サービス",
+    "expected": [
+      "s9"
+    ]
+  },
+  {
+    "id": "h25",
+    "tag": "ja",
+    "project": "shopfront",
+    "include_personal": false,
+    "query": "決済後にログアウトされる",
+    "expected": [
+      "s11"
+    ]
+  },
+  {
+    "id": "h26",
+    "tag": "ja",
+    "project": "ledger",
+    "include_personal": false,
+    "query": "毎晩の照合ジョブの実行方法",
+    "expected": [
+      "l9"
+    ]
+  },
+  {
+    "id": "h27",
+    "tag": "ja",
+    "project": "ledger",
+    "include_personal": false,
+    "query": "仕訳の貸借が一致すること",
+    "expected": [
+      "l2"
+    ]
+  },
+  {
+    "id": "h28",
+    "tag": "ja",
+    "project": "kansai-clinic",
+    "include_personal": false,
+    "query": "祝日の診療時間",
+    "expected": [
+      "k2"
+    ]
+  },
+  {
+    "id": "h29",
+    "tag": "ja",
+    "project": "kansai-clinic",
+    "include_personal": false,
+    "query": "スキャンしたPDFの文字認識",
+    "expected": [
+      "k6"
+    ]
+  },
+  {
+    "id": "h30",
+    "tag": "ja",
+    "project": "shopfront",
+    "include_personal": true,
+    "query": "日本の顧客への返信の文体",
+    "expected": [
+      "p5"
+    ]
+  }
+]

@@ -1,9 +1,22 @@
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 
 /// Must match the vector column size in migrations/0002_memory_embeddings.sql.
 pub const DIMENSION: usize = 384;
+
+/// Bounds the peak memory while long records are indexed.
+const BATCH: usize = 4;
+
+/// Longer than a usual query.
+const PAD_TOKENS: usize = 32;
 
 pub trait Embedder: Send + Sync {
     /// Stored with each vector so a model change marks old vectors as unindexed.
@@ -16,17 +29,25 @@ pub trait Embedder: Send + Sync {
 /// handles Japanese and English text without an API key.
 pub struct LocalE5 {
     model: Mutex<TextEmbedding>,
+    /// Queries that wait for the model or use it.
+    queries: AtomicUsize,
 }
 
 impl LocalE5 {
-    /// Downloads the model files (~120 MB) on first use into `cache_dir`.
+    /// Downloads the model files (~490 MB) on first use into `cache_dir`.
     pub fn load(cache_dir: PathBuf) -> Result<Self, String> {
         let options = TextInitOptions::new(EmbeddingModel::MultilingualE5Small)
             .with_cache_dir(cache_dir)
             .with_show_download_progress(false);
-        let model = TextEmbedding::try_new(options).map_err(|e| e.to_string())?;
+        let mut model = TextEmbedding::try_new(options).map_err(|e| e.to_string())?;
+        // ONNX Runtime needs about 80 ms more when the input length differs
+        // from the last one. Padding in steps keeps most queries equal.
+        if let Some(padding) = model.tokenizer.get_padding_mut() {
+            padding.pad_to_multiple_of = Some(PAD_TOKENS);
+        }
         Ok(LocalE5 {
             model: Mutex::new(model),
+            queries: AtomicUsize::new(0),
         })
     }
 
@@ -43,11 +64,22 @@ impl Embedder for LocalE5 {
     }
 
     fn embed_passages(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
-        self.embed(texts.iter().map(|t| format!("passage: {t}")).collect())
+        let mut out = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(BATCH) {
+            // Indexing can take minutes, so queries go first.
+            while self.queries.load(Ordering::Relaxed) > 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            out.extend(self.embed(batch.iter().map(|t| format!("passage: {t}")).collect())?);
+        }
+        Ok(out)
     }
 
     fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
-        self.embed(vec![format!("query: {text}")])?
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        let result = self.embed(vec![format!("query: {text}")]);
+        self.queries.fetch_sub(1, Ordering::Relaxed);
+        result?
             .pop()
             .ok_or_else(|| "model returned no embedding".into())
     }
