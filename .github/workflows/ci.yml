@@ -1,0 +1,76 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      db:
+        image: pgvector/pgvector:0.8.1-pg17
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    env:
+      DATABASE_URL: postgres://postgres:ci@localhost/postgres
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.93.1 --profile minimal --component rustfmt,clippy && rustup default 1.93.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+
+  # Builds the image, starts the documented deployment and takes a backup.
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      POSTGRES_PASSWORD: cionly
+      SYNCLLM_DOMAIN: localhost
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: docker compose -f deploy/compose.yaml up --build --detach --wait --wait-timeout 300 db app
+      - name: Store and recall one record
+        run: |
+          compose="docker compose -f deploy/compose.yaml"
+          token=$($compose exec -T app syncllm admin create-token ci)
+          run="$compose exec -T -e SYNCLLM_URL=http://127.0.0.1:8787 -e SYNCLLM_TOKEN=$token app syncllm"
+          $run remember --personal --kind decision --source ci "Deploy with compose"
+          $run recall --personal deploy | grep "Deploy with compose"
+      - name: Back up and verify
+        run: |
+          docker compose -f deploy/compose.yaml cp deploy/backup.sh db:/tmp/backup.sh
+          docker compose -f deploy/compose.yaml exec -T \
+            -e DATABASE_URL=postgres://syncllm:cionly@localhost/syncllm \
+            db sh /tmp/backup.sh /tmp/backups | grep "1 records"
+      - if: failure()
+        run: docker compose -f deploy/compose.yaml logs

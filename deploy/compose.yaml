@@ -1,0 +1,54 @@
+# Set SYNCLLM_DOMAIN and POSTGRES_PASSWORD in the shell or in a secret store.
+# The password becomes part of a URL, so use letters and digits only.
+name: syncllm
+
+services:
+  db:
+    image: pgvector/pgvector:0.8.1-pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: syncllm
+      POSTGRES_DB: syncllm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U syncllm"]
+      interval: 5s
+      retries: 20
+
+  app:
+    build: ..
+    image: ghcr.io/syncllm/syncllm:${SYNCLLM_VERSION:-latest}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://syncllm:${POSTGRES_PASSWORD}@db/syncllm
+      SYNCLLM_ALLOWED_HOSTS: ${SYNCLLM_DOMAIN:?set SYNCLLM_DOMAIN}
+      SYNCLLM_MIGRATE: "true"
+    volumes:
+      - models:/models
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 3500m
+    # Longer than the 30 second request timeout.
+    stop_grace_period: 40s
+
+  # Any proxy that terminates TLS works. Remove this one if you have your own.
+  proxy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [app]
+    command: caddy reverse-proxy --from ${SYNCLLM_DOMAIN} --to app:8787
+    ports: ["80:80", "443:443"]
+    volumes:
+      - caddy:/data
+
+volumes:
+  db:
+  models:
+  caddy:
