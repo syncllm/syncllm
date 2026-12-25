@@ -10,7 +10,7 @@ MCP servers and skills in one place, and brings them to each coding agent or cha
 | Claude Code | yes | yes | yes | yes | 2.1.358 |
 | OpenCode | yes | yes | yes | yes | 1.18.35 (connection and files) |
 | Pi | yes | no | no | no | 1.11.0 |
-| Claude Desktop | yes | no | no | no | not tested in the app |
+| Claude Desktop | not tested | no | no | no | not tested in the app |
 
 One installation serves one owner. There are no team roles.
 
